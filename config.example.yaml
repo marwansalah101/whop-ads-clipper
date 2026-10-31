@@ -65,6 +65,8 @@ live:
   pre_s: 40
   post_s: 20
   z_threshold: 3.0
+  min_ratio: 2.5                # spike rate must also be >= 2.5x the baseline mean
+  streamlink_args: []
   merge_s: 45
   max_per_hour: 6
 

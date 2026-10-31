@@ -275,13 +275,16 @@ class LiveCfg(_Base):
     baseline_s: int = 600
     min_baseline_s: int = 120
     z_threshold: float = 3.0
-    min_rate: float = 0.5
+    min_rate: float = 0.5          # msg/s floor so dead chats don't trigger
+    min_ratio: float = 2.5         # window rate must also be >= this x baseline mean (noise guard)
     audio_boost_ratio: float = 2.0
     audio_window_s: float = 10.0
     audio_boost_factor: float = 1.5
     merge_s: float = 45.0
     max_per_hour: int = 6
     min_coverage: float = 0.8
+    offline_grace_polls: int = 2
+    streamlink_args: list[str] = Field(default_factory=list)
     irc_host: str = "irc.chat.twitch.tv"
     irc_port: int = 6697
     irc_tls: bool = True

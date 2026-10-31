@@ -220,6 +220,8 @@ class CodexCfg(_Base):
 
 
 class AnthropicCfg(_Base):
+    # Off by default: used only when enabled here, listed in llm.chain AND ANTHROPIC_API_KEY is set.
+    enabled: bool = False
     model: str = "claude-opus-5-5"
     effort: Literal["low", "medium", "high", "xhigh", "max"] = "medium"
     max_tokens: int = 16000
@@ -227,12 +229,38 @@ class AnthropicCfg(_Base):
     server_fallback: bool = True  # route safety refusals to a fallback model server-side
 
 
+LLM_PROVIDERS = ("codex_exec", "anthropic_api", "heuristic")
+
+
 class LLMCfg(_Base):
-    provider: Literal["codex_exec", "anthropic_api", "heuristic"] = "codex_exec"
+    # Providers tried in order for each batch; heuristic is always the final fallback.
+    chain: list[Literal["codex_exec", "anthropic_api", "heuristic"]] = Field(
+        default_factory=lambda: ["codex_exec", "heuristic"])
     batch_interval_min: int = Field(default=30, ge=1)
     max_batch: int = Field(default=40, ge=1)
     codex: CodexCfg = Field(default_factory=CodexCfg)
     anthropic: AnthropicCfg = Field(default_factory=AnthropicCfg)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _legacy_provider(cls, data: Any) -> Any:
+        """Accept the old single ``provider:`` key as ``chain: [provider, heuristic]``."""
+        if isinstance(data, dict) and "provider" in data:
+            data = dict(data)
+            prov = data.pop("provider")
+            data.setdefault("chain", [prov] if prov == "heuristic" else [prov, "heuristic"])
+        return data
+
+    @field_validator("chain")
+    @classmethod
+    def _chain(cls, v: list[str]) -> list[str]:
+        out: list[str] = []
+        for p in v:
+            if p not in out:
+                out.append(p)
+        if "heuristic" in out:
+            out = out[: out.index("heuristic")]
+        return out + ["heuristic"]
 
 
 class RenderCfg(_Base):
@@ -292,8 +320,15 @@ class LiveCfg(_Base):
 
 class YouTubeCfg(_Base):
     enabled: bool = True
-    privacy: Literal["public", "unlisted", "private"] = "public"
+    # false (default): the API project has not passed the YouTube audit, so uploads go up
+    # private and you flip them public in YouTube Studio (Telegram "Make public" + Done).
+    audited: bool = False
+    privacy: Literal["public", "unlisted", "private"] = "public"  # used only when audited
     category_id: str = "24"
+    upload_cost_units: int = Field(default=100, ge=0)   # videos.insert (~100 since Dec 2025)
+    list_cost_units: int = Field(default=1, ge=0)       # videos.list per call
+    daily_quota_units: int = Field(default=10000, ge=1)
+    pending_public_reminder_h: float = 48.0             # keep re-listing in every digest after this
 
 
 class InstagramCfg(_Base):

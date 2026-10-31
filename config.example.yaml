@@ -24,7 +24,9 @@ transcribe:
   threads: 2
 
 llm:
-  provider: codex_exec           # codex_exec | anthropic_api | heuristic
+  # Tried in order each batch; heuristic is always the last resort.
+  # anthropic_api is used only if listed here AND anthropic.enabled AND ANTHROPIC_API_KEY is set.
+  chain: [codex_exec, heuristic]
   batch_interval_min: 30
   max_batch: 40
   codex:
@@ -34,7 +36,8 @@ llm:
     use_output_schema: true
     extra_args: []
   anthropic:
-    model: claude-opus-5-5       # needs ANTHROPIC_API_KEY in .env
+    enabled: false               # opt-in; also add anthropic_api to chain and ANTHROPIC_API_KEY to .env
+    model: claude-opus-5-5
     effort: medium
     max_tokens: 16000
 
@@ -73,8 +76,13 @@ live:
 platforms:
   youtube:
     enabled: true
-    privacy: unlisted            # public | unlisted | private  (start unlisted while testing)
+    audited: false               # false: upload PRIVATE, Telegram asks you to make it public in Studio (Done button)
+    privacy: public              # used only when audited: true (public | unlisted | private)
     category_id: "24"
+    upload_cost_units: 100       # videos.insert quota cost (was ~1600 before Dec 2025)
+    list_cost_units: 1
+    daily_quota_units: 10000
+    pending_public_reminder_h: 48   # still private after this: listed in every 09:00 digest
   instagram:
     enabled: true
     api_version: v23.0

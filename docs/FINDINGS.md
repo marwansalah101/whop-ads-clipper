@@ -7,8 +7,8 @@ primary sources it is marked **unverified** and the code avoids depending on it.
 
 * **Binary:** OpenAI ships `codex` for `aarch64-unknown-linux-musl` (GitHub release tarball
   `codex-aarch64-unknown-linux-musl.tar.gz`, also inside the `@openai/codex` npm package).
-  The musl build is static, so it runs on Ubuntu 22.04 ARM with no extra libraries.
-  `install.sh` installs it through npm when Node is present, with the release tarball as a fallback.
+  The musl build is static, so it runs on Ubuntu 24.04 ARM with no extra libraries.
+  `install.sh` installs it from the release tarball into `/usr/local/bin/codex`.
 * **Login on a headless box:** you can do it either of two ways:
   1. `codex login --device-auth`. This is a device-code flow and is in beta. You first have to
      turn on device-code login in ChatGPT → Settings → Security (a workspace admin has to allow it
@@ -73,15 +73,18 @@ These are estimates. Run `python -m clipper bench` on the box to measure the rea
 
 1. **YouTube: uploads from unverified API projects are forced to private.** Videos uploaded with
    `videos.insert` from an API project created after 28 July 2020 that hasn't passed the YouTube
-   API Services audit stay *private* whatever `privacyStatus` you send. Submit the audit form for your
-   GCP project before you expect public Shorts. Until it passes, set `platforms.youtube.privacy:
-   unlisted` (it will still come out private) to test the pipeline end to end.
+   API Services audit stay *private* whatever `privacyStatus` you send. `clipper` handles this with
+   `platforms.youtube.audited: false` (the default): it uploads private on purpose, sends you a
+   Telegram "Make public" message with the YouTube Studio link and a **Done** button, and only then
+   sends the Whop submission message. Set `audited: true` once the audit passes.
 2. **YouTube: OAuth apps in "Testing" status get refresh tokens that expire after 7 days.** Set the
    OAuth consent screen to **In production**. You'll see an "unverified app" warning for your own
    account, which is fine for personal use.
-3. **YouTube quota:** the default is 10,000 units a day, and `videos.insert` has historically cost
-   1,600 units, so the default quota allows about 6 uploads a day. That matches the
-   6/day/platform cap. Tracking calls (`videos.list`) cost 1 unit each.
+3. **YouTube quota:** the default is 10,000 units a day. Since **December 2025** a video upload
+   (`videos.insert`) costs about **100 units** (it was about 1,600 before), so quota is no longer what
+   limits you to 6 uploads a day; the posting cap is. `videos.list` costs 1 unit. The costs are
+   config values (`platforms.youtube.upload_cost_units`, `list_cost_units`, `daily_quota_units`) and a
+   quota guard tracks spending per Pacific-time day. See §5.
 4. **Instagram:** the Reels publishing flow (container, then status poll, then `media_publish`) needs a
    **professional** (Business or Creator) account and the scopes `instagram_business_basic`,
    `instagram_business_content_publish` and `instagram_business_manage_insights`. Long-lived
@@ -92,12 +95,41 @@ These are estimates. Run `python -m clipper bench` on the box to measure the rea
    memory use all stay under 20 % for 7 days, Oracle may stop the instance. This pipeline is often
    idle, so **upgrade the tenancy to Pay-As-You-Go**. Always-Free resources stay free and
    reclamation stops. The alternative is to accept the risk.
-6. **Ubuntu 22.04 ships Python 3.10 and ffmpeg 4.4.** `install.sh` installs Python 3.11 from the
-   deadsnakes PPA. Every ffmpeg filter `clipper` uses (ass, loudnorm, boxblur, overlay
-   `enable=`, trim/atempo/concat, silencedetect, segment+strftime) exists in 4.4.
+6. **Target OS is Ubuntu 24.04 LTS (ARM64).** It ships Python 3.12 (system `python3`) and ffmpeg 6.1.1
+   with libass, so `install.sh` uses only the Ubuntu archive (no PPAs). Tests run on 3.12, and the
+   development ffmpeg is 6.1.1, the same as the target.
 7. **Telegram bots can upload at most 50 MB.** Renders are bitrate-capped (`render.max_file_mb`,
    45 MB by default) so the TikTok handoff always fits.
 8. **Twitch:** the Helix `GET /streams` call needs an app access token (client-credentials) from a
    registered Twitch app. Chat is read anonymously over IRC as `justinfan<random>`, which needs
    no token. Recent streamlink versions filter out ad segments, which leaves gaps in time. The window
    extractor measures how much of the window it actually has and drops windows with less than 80 %.
+
+## 5. Second round (2026-10-31): Ubuntu 24.04, unaudited YouTube, quota, LLM chain
+
+* **Ubuntu 24.04 (noble):** the `ffmpeg` package is 7:6.1.1-3ubuntu5 (arm64 build available) and the
+  default `python3` is 3.12. Every wheel `clipper` needs has cp312 aarch64 builds (ctranslate2 for
+  faster-whisper, opencv-python-headless, PyAV, numpy). `python3 -m venv` needs `python3-venv`.
+  PEP 668 blocks `pip install` into the system Python, which doesn't matter because everything goes
+  into `.venv`.
+* **YouTube upload cost:** Google's API revision history records a change "from approximately 1600
+  units to approximately 100 units" for a video upload (dated 4 Dec 2025 by secondary sources).
+  Some 2026 sources say uploads were later moved to their own per-method quota bucket (1 unit each,
+  about 100 uploads a day). I couldn't confirm that from Google's own page, so the default stays at
+  100 and the value is configurable. If Google's Quota Calculator shows a different number, change
+  `upload_cost_units`.
+* **Unaudited YouTube projects:** see §4.1. Studio edit link format: `https://studio.youtube.com/video/<id>/edit`.
+  The poster also checks `privacyStatus` with `videos.list` every 30 minutes (1 unit) and promotes a
+  post automatically if you made it public without tapping Done.
+* **Which login `codex` used:** `codex login status` prints `Logged in using ChatGPT` for a cached
+  ChatGPT login, `Logged in using an API key - sk-…` for a cached key, and `Not logged in`
+  otherwise. An env-var key (`OPENAI_API_KEY` / `CODEX_API_KEY`) doesn't show up there, but `exec`
+  would use it. So `clipper` **removes those variables from codex's environment on every call**,
+  forcing the ChatGPT login. `python -m clipper check` runs a real `codex exec` smoke test with them
+  removed and reports the login mode. It falls back to reading `auth.json` (`tokens` present and no
+  `OPENAI_API_KEY`) if the status wording changes. These output strings come from third-party docs
+  and source code, not OpenAI's own docs (**unverified wording**). The check fails unless the mode
+  is `chatgpt`.
+* **LLM chain:** the default is `codex_exec → heuristic`. `anthropic_api` runs only when it is listed
+  in `llm.chain`, `llm.anthropic.enabled: true` **and** `ANTHROPIC_API_KEY` is set. It is never in
+  the default chain.

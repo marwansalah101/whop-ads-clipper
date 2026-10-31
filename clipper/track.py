@@ -121,7 +121,10 @@ def daily_summary(db: Database, cfg: AppConfig, now: Optional[float] = None) -> 
                              (k["id"], since)) or 0
         posted = db.scalar(
             "SELECT COUNT(*) FROM posts p JOIN clips c ON c.id = p.clip_id WHERE c.campaign_id = ? "
-            "AND p.status IN ('published','handoff_sent') AND p.published_at >= ?", (k["id"], since)) or 0
+            "AND p.status IN ('published','handoff_sent','pending_public') AND p.published_at >= ?", (k["id"], since)) or 0
+        awaiting = db.scalar(
+            "SELECT COUNT(*) FROM posts p JOIN clips c ON c.id = p.clip_id WHERE c.campaign_id = ? AND p.status = 'pending_public'",
+            (k["id"],)) or 0
         submitted = db.scalar(
             "SELECT COUNT(*) FROM submissions s JOIN posts p ON p.id = s.post_id JOIN clips c ON c.id = p.clip_id "
             "WHERE c.campaign_id = ? AND s.submitted_at >= ?", (k["id"], since)) or 0
@@ -131,7 +134,8 @@ def daily_summary(db: Database, cfg: AppConfig, now: Optional[float] = None) -> 
         earn = sum(latest[p]["est_earnings"] for p in post_ids if p in latest)
         tot_views += views
         tot_earn += earn
-        lines.append(f"\n• {k['name']}: clips {made} (rejected {rejected}), posted {posted}, submitted {submitted}, "
+        lines.append(f"\n• {k['name']}: clips {made} (rejected {rejected}), posted {posted}"
+                     + (f" ({awaiting} awaiting public)" if awaiting else "") + f", submitted {submitted}, "
                      f"views {views:,}, est. ${earn:,.2f}")
     lines.append(f"\nTotal tracked views {tot_views:,} · est. earnings ${tot_earn:,.2f}")
     aud = audience_line(db)

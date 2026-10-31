@@ -73,13 +73,25 @@ def validate_all(cfg: AppConfig, db: Database, refresh: bool = True) -> list[Che
             out.append(CheckResult("twitch", False, str(e)))
         for b in ("streamlink", "ffmpeg"):
             out.append(CheckResult(b, shutil.which(b) is not None, shutil.which(b) or "not on PATH"))
-    # llm
-    if cfg.llm.provider == "codex_exec":
-        binary = shutil.which(cfg.llm.codex.binary)
-        auth_file = Path(os.environ.get("CODEX_HOME", Path.home() / ".codex")) / "auth.json"
-        out.append(CheckResult("codex", bool(binary) and auth_file.is_file(),
-                               f"binary {binary or 'missing'}, auth.json {'present' if auth_file.is_file() else 'missing'}"))
-    elif cfg.llm.provider == "anthropic_api":
-        out.append(CheckResult("anthropic", bool(os.environ.get("ANTHROPIC_API_KEY")), "ANTHROPIC_API_KEY set"
-                               if os.environ.get("ANTHROPIC_API_KEY") else "ANTHROPIC_API_KEY missing"))
+    # llm chain
+    out += check_llm(cfg)
     return out
+
+
+def check_llm(cfg: AppConfig, runner=None) -> list[CheckResult]:
+    import subprocess
+
+    from ..select.codex_exec import smoke_test
+    from ..select.runner import anthropic_allowed
+
+    run = runner or subprocess.run
+    res: list[CheckResult] = []
+    for name in cfg.llm.chain:
+        if name == "codex_exec":
+            sm = smoke_test(cfg.llm.codex, runner=run)
+            res.append(CheckResult("codex", sm.ok, sm.detail))
+        elif name == "anthropic_api":
+            ok, why = anthropic_allowed(cfg)
+            res.append(CheckResult("anthropic", True, f"in chain ({why})" if ok else f"skipped: {why}"))
+    res.append(CheckResult("llm chain", True, " -> ".join(cfg.llm.chain)))
+    return res

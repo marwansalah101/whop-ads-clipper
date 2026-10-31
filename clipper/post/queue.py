@@ -9,20 +9,20 @@ from ..config import AppConfig
 from ..db import Database
 from ..timeutil import in_any_window, is_quiet, local_day_start
 
-DONE_STATUSES = ("published", "handoff_sent")
+DONE_STATUSES = ("published", "handoff_sent", "pending_public")
 
 
 def published_today(db: Database, cfg: AppConfig, platform: str, now: float) -> int:
     start = local_day_start(now, cfg.posting.tz)
     return int(db.scalar(
-        "SELECT COUNT(*) FROM posts WHERE platform = ? AND status IN ('published','handoff_sent') AND published_at >= ?",
+        "SELECT COUNT(*) FROM posts WHERE platform = ? AND status IN ('published','handoff_sent','pending_public') AND published_at >= ?",
         (platform, start),
     ) or 0)
 
 
 def last_published_at(db: Database, platform: str) -> Optional[float]:
     return db.scalar(
-        "SELECT MAX(published_at) FROM posts WHERE platform = ? AND status IN ('published','handoff_sent')", (platform,)
+        "SELECT MAX(published_at) FROM posts WHERE platform = ? AND status IN ('published','handoff_sent','pending_public')", (platform,)
     )
 
 
@@ -73,7 +73,7 @@ def next_post(db: Database, cfg: AppConfig, platform: str, now: float) -> Option
         if cid not in per_campaign_today:
             per_campaign_today[cid] = int(db.scalar(
                 "SELECT COUNT(*) FROM posts p JOIN clips c ON c.id = p.clip_id WHERE c.campaign_id = ? AND p.platform = ? "
-                "AND p.status IN ('published','handoff_sent') AND p.published_at >= ?",
+                "AND p.status IN ('published','handoff_sent','pending_public') AND p.published_at >= ?",
                 (cid, platform, day_start)) or 0)
         key = (per_campaign_today[cid], r["created_at"], r["id"])
         if best_key is None or key < best_key:

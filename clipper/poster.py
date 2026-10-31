@@ -13,6 +13,7 @@ from .config import AppConfig, ConfigManager
 from .db import Database, loads
 from .errors import AuthError, PublishError, TransientError
 from .post.base import PostContext, Publisher, social_caption
+from .post.lifecycle import notify_handoff, notify_make_public, promote_public, submit_button
 from .post.queue import backoff_s, next_post, platform_slot_open
 from .scheduler import Scheduler
 from .track import collect_audience, collect_metrics
@@ -21,10 +22,6 @@ log = logging.getLogger(__name__)
 
 WINDOWED_PLATFORMS = ("youtube", "instagram")
 EXIT_CONFIG = 2  # systemd: RestartPreventExitStatus=2
-
-
-def submit_button(post_id: int) -> list[list[dict[str, str]]]:
-    return [[{"text": "✅ Submitted", "callback_data": f"sub:{post_id}"}]]
 
 
 class Poster:
@@ -38,6 +35,7 @@ class Poster:
         self.sched = Scheduler(db, "poster")
         cfg = cfgm.get()
         self.sched.every("tracking", cfg.tracking.interval_h * 3600, self.run_tracking, run_at_start=False)
+        self.sched.every("yt_public_check", 30 * 60, self.check_pending_public, run_at_start=False)
         for name, every_s, fn in maintenance or []:
             self.sched.every(name, every_s, fn)
         self.recover()
@@ -56,13 +54,15 @@ class Poster:
         problems = []
         if cfg.platforms.youtube.enabled:
             from .auth.youtube import YouTubeAuth
+            from .post.quota import QuotaGuard
             from .post.youtube import YouTubePublisher
 
             auth = YouTubeAuth(cfg.tokens_dir)
             if not auth.exists():
                 problems.append("youtube enabled but tokens/youtube.json missing: run `python -m clipper.auth youtube`")
             else:
-                publishers["youtube"] = YouTubePublisher(auth, cfg.platforms.youtube)
+                publishers["youtube"] = YouTubePublisher(
+                    auth, cfg.platforms.youtube, quota=QuotaGuard(db, lambda: cfgm.get().platforms.youtube))
         if cfg.platforms.instagram.enabled:
             from .post.instagram import build_instagram
 
@@ -167,15 +167,15 @@ class Poster:
             self._retry_or_fail(post, platform, f"{type(e).__name__}: {e}", now, None,
                                 permanent=isinstance(e, PublishError))
             return None
-        self.db.update("posts", post["id"], status="published", external_id=res.external_id, url=res.url,
-                       published_at=time.time(), last_error=None)
-        self.db.notify(
-            "handoff",
-            f"✅ Posted to {platform.capitalize()} — {ctx.campaign}\n\n🎬 {ctx.hook}\nPost: {res.url}\n"
-            f"Submit here: {ctx.campaign_url}",
-            buttons=submit_button(post["id"]), post_id=post["id"],
-        )
-        log.info("post %d published: %s", post["id"], res.url)
+        manual_public = bool(getattr(self.publishers[platform], "manual_public", False))
+        self.db.update("posts", post["id"], status="pending_public" if manual_public else "published",
+                       external_id=res.external_id, url=res.url, published_at=now, last_error=None)
+        if manual_public:
+            notify_make_public(self.db, post["id"])
+            log.info("post %d uploaded private (unaudited project): %s; owner must make it public", post["id"], res.url)
+        else:
+            notify_handoff(self.db, post["id"])
+            log.info("post %d published: %s", post["id"], res.url)
         return post["id"]
 
     def _retry_or_fail(self, post: dict, platform: str, err: str, now: float, retry_after: Optional[float],
@@ -208,6 +208,30 @@ class Poster:
             self.db.notify("tiktok", text, buttons=submit_button(post["id"]), file_path=ctx.video_path, post_id=post["id"])
             self.db.update("posts", post["id"], status="handoff_sent", published_at=now, attempts=post["attempts"] + 1)
             n += 1
+        return n
+
+    def check_pending_public(self, now: float) -> int:
+        """Promote pending_public YouTube posts the owner already made public (even without tapping Done)."""
+        pub = self.publishers.get("youtube")
+        if pub is None or not hasattr(pub, "privacy_status") or self.db.platform_paused("youtube"):
+            return 0
+        rows = self.db.all("SELECT id, external_id FROM posts WHERE platform = 'youtube' AND status = 'pending_public' "
+                           "AND external_id IS NOT NULL")
+        if not rows:
+            return 0
+        try:
+            status = pub.privacy_status([r["external_id"] for r in rows])
+        except AuthError as e:
+            self.pause_for_auth("youtube", str(e))
+            return 0
+        except Exception as e:
+            log.warning("pending_public check failed: %s", e)
+            return 0
+        n = 0
+        for r in rows:
+            if status.get(r["external_id"]) == "public" and promote_public(self.db, r["id"], now):
+                log.info("post %d detected public; submission handoff queued", r["id"])
+                n += 1
         return n
 
     # ------------------------------------------------------------------ tracking

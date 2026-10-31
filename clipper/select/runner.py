@@ -1,9 +1,10 @@
-"""Batch selection: one LLM call per batch, validated, retried once, heuristic fallback."""
+"""Batch selection: one LLM call per batch, validated, retried once; provider chain then heuristic fallback."""
 from __future__ import annotations
 
 import logging
+import os
 import time
-from typing import Callable, Optional
+from typing import Callable, Optional, Union
 
 from ..alerts import alert
 from ..config import AppConfig, Campaign
@@ -16,23 +17,49 @@ from .heuristic import heuristic_decisions
 
 log = logging.getLogger(__name__)
 
-ProviderFactory = Callable[[AppConfig], Optional[LLMProvider]]
+ProviderFactory = Callable[[AppConfig], Union[None, LLMProvider, list[LLMProvider]]]
 
 
-def make_provider(cfg: AppConfig) -> Optional[LLMProvider]:
-    """Return the configured LLM provider, or None for the heuristic selector."""
-    name = cfg.llm.provider
-    if name == "heuristic":
-        return None
-    if name == "codex_exec":
-        from .codex_exec import CodexExecProvider
+def anthropic_allowed(cfg: AppConfig) -> tuple[bool, str]:
+    if not cfg.llm.anthropic.enabled:
+        return False, "llm.anthropic.enabled is false"
+    if not os.environ.get("ANTHROPIC_API_KEY"):
+        return False, "ANTHROPIC_API_KEY is not set"
+    return True, "enabled"
 
-        return CodexExecProvider(cfg.llm.codex)
-    if name == "anthropic_api":
-        from .anthropic_api import AnthropicProvider
 
-        return AnthropicProvider(cfg.llm.anthropic)
-    raise ValueError(f"unknown llm provider {name}")
+def make_providers(cfg: AppConfig) -> list[LLMProvider]:
+    """LLM providers from ``llm.chain`` in order (heuristic is the implicit last resort).
+
+    anthropic_api is included only when it is listed in the chain, explicitly enabled and
+    ANTHROPIC_API_KEY is present -- it is never part of the default chain.
+    """
+    out: list[LLMProvider] = []
+    for name in cfg.llm.chain:
+        if name == "heuristic":
+            break
+        if name == "codex_exec":
+            from .codex_exec import CodexExecProvider
+
+            out.append(CodexExecProvider(cfg.llm.codex))
+        elif name == "anthropic_api":
+            ok, why = anthropic_allowed(cfg)
+            if not ok:
+                log.info("anthropic_api skipped: %s", why)
+                continue
+            from .anthropic_api import AnthropicProvider
+
+            out.append(AnthropicProvider(cfg.llm.anthropic))
+    return out
+
+
+make_provider = make_providers  # backwards-compatible name
+
+
+def _as_list(p: Union[None, LLMProvider, list[LLMProvider]]) -> list[LLMProvider]:
+    if p is None:
+        return []
+    return list(p) if isinstance(p, (list, tuple)) else [p]
 
 
 def clips_today(db: Database, campaign_id: int, tz: str, now: Optional[float] = None) -> int:
@@ -110,25 +137,30 @@ def run_selection(db: Database, cfg: AppConfig, provider_factory: ProviderFactor
     if not cands:
         return stats
     batch_id = int(now)
-    provider = None
+    providers: list[LLMProvider] = []
     try:
-        provider = provider_factory(cfg)
+        providers = _as_list(provider_factory(cfg))
     except Exception as e:
-        log.error("cannot create LLM provider: %s", e)
-        alert(db, "llm_provider", f"LLM provider '{cfg.llm.provider}' unavailable ({e}); using heuristic.", cfg.ops.alert_cooldown_h)
-    if provider is None:
-        decisions = heuristic_decisions(cands, briefs)
-        selector = "heuristic"
-    else:
+        log.error("cannot create LLM providers: %s", e)
+        alert(db, "llm_provider", f"LLM providers {cfg.llm.chain} unavailable ({e}); using heuristic.", cfg.ops.alert_cooldown_h)
+    decisions = None
+    selector = "heuristic"
+    failures: list[str] = []
+    for provider in providers:
         try:
             decisions = llm_select(provider, cands, briefs)
             selector = provider.name
+            break
         except SelectionError as e:
             db.log_error("select", str(e))
-            alert(db, "llm_failure", f"LLM selection failed ({provider.name}); heuristic used for {len(cands)} candidates.\n{str(e)[:400]}",
-                  cfg.ops.alert_cooldown_h)
-            decisions = heuristic_decisions(cands, briefs)
-            selector = "heuristic-fallback"
+            failures.append(f"{provider.name}: {str(e)[:300]}")
+    if failures:
+        used = selector if decisions is not None else "heuristic"
+        alert(db, "llm_failure", f"LLM selection failed ({'; '.join(failures)[:600]}); {used} used for {len(cands)} candidates.",
+              cfg.ops.alert_cooldown_h)
+    if decisions is None:
+        decisions = heuristic_decisions(cands, briefs)
+        selector = "heuristic-fallback" if providers else "heuristic"
     stats["selector"] = selector
     stats["candidates"] = len(cands)
     cmap = {c.id: c for c in cands}

@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# clipper installer for Ubuntu 22.04 (ARM64 / Oracle Ampere A1; amd64 also works).
+# clipper installer for Ubuntu 24.04 LTS (ARM64 / Oracle Ampere A1; amd64 also works).
+# Uses the system Python 3.12 and ffmpeg 6.1 from the Ubuntu archive (no PPAs).
 # Idempotent: safe to re-run after `git pull`.
 #
 #   ./install.sh                 # system deps, venv, codex, cloudflared, whisper model, systemd units
@@ -33,18 +34,16 @@ case "$ARCH" in
   *) echo "unsupported architecture $ARCH" >&2; exit 1 ;;
 esac
 . /etc/os-release
-[ "${VERSION_ID:-}" = "22.04" ] || warn "tested on Ubuntu 22.04, this is ${PRETTY_NAME:-unknown}"
+[ "${VERSION_ID:-}" = "24.04" ] || warn "tested on Ubuntu 24.04, this is ${PRETTY_NAME:-unknown}"
 
 log "System packages"
 $SUDO apt-get update -y
-$SUDO DEBIAN_FRONTEND=noninteractive apt-get install -y software-properties-common ca-certificates curl git \
-  ffmpeg fonts-dejavu-core build-essential pkg-config sqlite3
-if ! command -v python3.11 >/dev/null 2>&1; then
-  log "Python 3.11 (deadsnakes PPA)"
-  $SUDO add-apt-repository -y ppa:deadsnakes/ppa
-  $SUDO apt-get update -y
-fi
-$SUDO DEBIAN_FRONTEND=noninteractive apt-get install -y python3.11 python3.11-venv python3.11-dev
+$SUDO DEBIAN_FRONTEND=noninteractive apt-get install -y ca-certificates curl git \
+  ffmpeg fonts-dejavu-core build-essential pkg-config sqlite3 \
+  python3 python3-venv python3-dev
+python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 12) else 1)' \
+  || { echo "need Python >= 3.12 (Ubuntu 24.04 ships 3.12); found $(python3 -V)" >&2; exit 1; }
+echo "python: $(python3 -V)   ffmpeg: $(ffmpeg -version | head -n1 | cut -d' ' -f3)"
 ffmpeg -hide_banner -filters 2>/dev/null | grep -q " ass " || warn "ffmpeg lacks the 'ass' filter (libass); captions will fail"
 
 log "cloudflared ($CF_ARCH)"
@@ -76,7 +75,7 @@ fi
 
 log "Python virtualenv"
 cd "$DIR"
-[ -d .venv ] || python3.11 -m venv .venv
+[ -d .venv ] || python3 -m venv .venv
 .venv/bin/pip install --upgrade pip wheel
 .venv/bin/pip install -r requirements.txt
 
@@ -116,7 +115,7 @@ cat <<EOF
 Installed. Next steps (see README.md):
   1. edit $DIR/config.yaml and $DIR/.env
   2. credentials:  .venv/bin/python -m clipper.auth telegram   (+ youtube on your laptop, instagram, codex login)
-  3. verify:       .venv/bin/python -m clipper check
+  3. verify:       .venv/bin/python -m clipper check            (runs a real codex exec smoke test)
   4. start:        sudo systemctl enable --now clipper.target
   5. logs:         journalctl -u 'clipper-*' -f      (also $DIR/data/logs/)
 EOF

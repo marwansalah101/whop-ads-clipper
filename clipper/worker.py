@@ -23,7 +23,7 @@ from .detect.scenes import detect_cuts
 from .detect.variants import generate_variants
 from .gate import gate_clip
 from .render import RenderJob, render
-from .select.runner import ProviderFactory, make_provider, run_selection
+from .select.runner import ProviderFactory, make_providers, run_selection
 from .transcribe import (Transcriber, WhisperTranscriber, segments_from_json, segments_to_json, slice_segments,
                          transcribe_media, words_in_range)
 
@@ -37,7 +37,7 @@ WINDOW_SLACK_S = 3.0
 
 class Worker:
     def __init__(self, cfgm: ConfigManager, db: Database, transcriber: Optional[Transcriber] = None,
-                 provider_factory: ProviderFactory = make_provider, downloader: Optional[Downloader] = None,
+                 provider_factory: ProviderFactory = make_providers, downloader: Optional[Downloader] = None,
                  render_fn: Callable = render, silence_fn: Callable = media.silence_ratio,
                  scene_fn: Callable = detect_cuts):
         self.cfgm = cfgm

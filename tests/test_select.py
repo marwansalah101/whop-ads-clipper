@@ -116,7 +116,7 @@ def _seed(db, cfg):
 
 
 def _cfg(provider="codex_exec"):
-    return AppConfig.model_validate({"llm": {"provider": provider}, "campaigns": [{
+    return AppConfig.model_validate({"llm": {"chain": [provider]}, "campaigns": [{
         "name": "c", "campaign_url": "https://whop.com/c", "source_mode": "file", "source": {"url": "https://x/a.mp4"},
         "rules": {"min_s": 10, "max_s": 20, "required_tags": ["#Tag"]}, "max_clips_per_day": 2}]})
 
@@ -157,3 +157,49 @@ def test_run_selection_respects_daily_quota(db):
     stats = run_selection(db, cfg)
     assert stats["candidates"] == 0
     assert db.scalar("SELECT COUNT(*) FROM candidates WHERE status='ready'") == 3
+
+
+from clipper.select.anthropic_api import AnthropicProvider
+from clipper.select.codex_exec import CodexExecProvider
+from clipper.select.runner import make_providers
+
+
+def test_default_chain_is_codex_then_heuristic(monkeypatch):
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-x")
+    cfg = AppConfig()
+    assert cfg.llm.chain == ["codex_exec", "heuristic"]
+    assert [type(p) for p in make_providers(cfg)] == [CodexExecProvider]
+
+
+def test_anthropic_needs_chain_enabled_and_key(monkeypatch):
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    listed = {"chain": ["codex_exec", "anthropic_api"]}
+    assert len(make_providers(AppConfig.model_validate({"llm": listed}))) == 1  # listed but not enabled
+    enabled = {**listed, "anthropic": {"enabled": True}}
+    assert len(make_providers(AppConfig.model_validate({"llm": enabled}))) == 1  # enabled but no key
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-x")
+    provs = make_providers(AppConfig.model_validate({"llm": enabled}))
+    assert [type(p) for p in provs] == [CodexExecProvider, AnthropicProvider]
+    assert AppConfig.model_validate({"llm": enabled}).llm.chain[-1] == "heuristic"
+    # enabled + key but not listed in the chain: still unused
+    assert len(make_providers(AppConfig.model_validate({"llm": {"anthropic": {"enabled": True}}}))) == 1
+
+
+def test_legacy_provider_key_and_chain_normalisation():
+    assert AppConfig.model_validate({"llm": {"provider": "heuristic"}}).llm.chain == ["heuristic"]
+    assert AppConfig.model_validate({"llm": {"provider": "codex_exec"}}).llm.chain == ["codex_exec", "heuristic"]
+    assert AppConfig.model_validate({"llm": {"chain": ["heuristic", "codex_exec"]}}).llm.chain == ["heuristic"]
+
+
+def test_chain_falls_through_to_next_provider(db):
+    cfg = _cfg()
+    cfg.campaigns[0].rules.required_text = []
+    _seed(db, cfg)
+    ids = [r["id"] for r in db.all("SELECT id FROM candidates ORDER BY id")]
+    first = FakeProvider(["junk", "junk"])
+    first.name = "codex_exec"
+    second = FakeProvider([json.dumps({"decisions": [{**good(ids[0], 2, 14), "caption": "Ok."}]})])
+    second.name = "anthropic_api"
+    stats = run_selection(db, cfg, provider_factory=lambda c: [first, second])
+    assert stats["selector"] == "anthropic_api" and stats["kept"] == 1
+    assert "codex_exec" in db.one("SELECT text FROM notifications WHERE kind='alert'")["text"]

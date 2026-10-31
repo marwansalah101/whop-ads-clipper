@@ -6,7 +6,7 @@ campaign-approved footage and live Twitch streams into captioned 9:16 clips. It 
 post it asks you to submit the post on Whop (submission stays manual on purpose; see
 [docs/FINDINGS.md](docs/FINDINGS.md)).
 
-It runs 24/7 on an Oracle Cloud Always Free Ampere A1 VM (2 OCPU, 12 GB RAM, Ubuntu 22.04, ARM64).
+It runs 24/7 on an Oracle Cloud Always Free Ampere A1 VM (2 OCPU, 12 GB RAM, Ubuntu 24.04 LTS, ARM64).
 
 ```
           ┌──────────── capture ────────────┐        ┌──────────── worker ─────────────┐
@@ -33,7 +33,7 @@ The worker does one heavy job at a time (whisper, scene detection, render) at `N
 ## 1. Create the server
 
 1. In Oracle Cloud, go to **Compute → Instances → Create instance**.
-   * Image: **Canonical Ubuntu 22.04** (aarch64).
+   * Image: **Canonical Ubuntu 24.04** (aarch64). It ships Python 3.12 and ffmpeg 6.1, so no extra repositories are needed.
    * Shape: **VM.Standard.A1.Flex**, 2 OCPU, 12 GB memory.
    * Boot volume: 100 GB is plenty. Free accounts get 200 GB in total.
    * Add your SSH public key.
@@ -57,8 +57,8 @@ cd ~/clipper && ./install.sh
 
 `install.sh` installs:
 
-* Python 3.11 (deadsnakes PPA)
-* ffmpeg with libass, and DejaVu fonts
+* system Python 3.12 + `python3-venv`
+* ffmpeg 6.1 (with libass) and DejaVu fonts, from the Ubuntu archive
 * cloudflared and the `codex` CLI (arm64 builds)
 * a virtualenv in `.venv` with faster-whisper, streamlink, yt-dlp, PySceneDetect and the Google/Anthropic SDKs
 * the `base.en` int8 whisper model, downloaded ahead of time
@@ -85,7 +85,7 @@ nano ~/clipper/.env
 | `TELEGRAM_BOT_TOKEN` | always | Telegram → @BotFather → `/newbot` |
 | `TWITCH_CLIENT_ID`, `TWITCH_CLIENT_SECRET` | live_twitch campaigns | https://dev.twitch.tv/console/apps → Register (category: Application Integration, redirect `http://localhost`) |
 | `IG_APP_ID`, `IG_APP_SECRET`, `IG_REDIRECT_URI` | Instagram | Meta app → Instagram → *API setup with Instagram login* (see 4.3) |
-| `ANTHROPIC_API_KEY` | only with `llm.provider: anthropic_api` | https://console.anthropic.com |
+| `ANTHROPIC_API_KEY` | only if you opt in to `anthropic_api` (see 4.5) | https://console.anthropic.com |
 
 Secrets live only in `.env` and `tokens/`. Both are git-ignored, and the logs redact token values.
 
@@ -174,9 +174,20 @@ When the command prompts you, send any message to your bot from your own Telegra
    ssh ubuntu@<server-ip> chmod 600 ~/clipper/tokens/youtube.json
    ```
 
-> **Important:** Google forces uploads from API projects that haven't been audited to **private**. Submit the
-> YouTube API Services audit form for your project. Until it passes, keep `platforms.youtube.privacy: unlisted` and treat YouTube as a test path.
-> The default quota of 10,000 units/day covers about 6 uploads/day.
+> **Unaudited projects (default `platforms.youtube.audited: false`):** Google forces uploads from API projects
+> that haven't passed the YouTube API Services audit to **private**. clipper uploads them private on purpose and
+> sends you a Telegram **"Make public"** message with the YouTube Studio link and a **✅ Done** button:
+> 1. Open the link, set *Visibility → Public*, save.
+> 2. Tap **Done**. The post becomes `published` and the Whop submission message follows.
+>
+> If you make it public without tapping Done, the poster notices within 30 minutes (`videos.list`, 1 quota unit) and
+> continues by itself. During quiet hours these messages are batched into the 09:00 digest. A video still private after
+> 48 h is re-listed in **every** digest until it's done. Submit the audit form, then set `audited: true` to post
+> directly with `privacy` (public/unlisted).
+>
+> **Quota:** 10,000 units/day by default. An upload costs about 100 units since Dec 2025 (it was about 1,600). The costs are in
+> config (`upload_cost_units`, `list_cost_units`, `daily_quota_units`), and a guard defers uploads when the
+> Pacific-time day's budget is spent.
 
 ### 4.3 Instagram (Instagram API with Instagram Login)
 
@@ -252,7 +263,9 @@ Instagram downloads each Reel from a `video_url`. The poster serves every file o
 
 ### 4.5 LLM for selection
 
-`llm.provider: codex_exec` (the default) runs `codex exec` with your **ChatGPT** login. Do one of the following:
+The default chain is `llm.chain: [codex_exec, heuristic]`. `codex exec` runs with your **ChatGPT** login.
+`OPENAI_API_KEY` and `CODEX_API_KEY` are removed from codex's environment, so an API key is never used by mistake.
+Do one of the following:
 
 * **Option A (reliable):** on your laptop, log in:
 
@@ -278,7 +291,12 @@ Instagram downloads each Reel from a `video_url`. The poster serves every file o
 
 Every 30 minutes the worker sends **one** call with all pending candidates. The output must be strict JSON that matches the schema.
 It is validated with pydantic and retried once. If it still fails, that batch falls back to the heuristic selector and you get an alert.
-Alternatives are `anthropic_api` (needs `ANTHROPIC_API_KEY`; the default model is `claude-opus-5-5`) and `heuristic` (no LLM).
+`anthropic_api` (default model `claude-opus-5-5`) is opt-in only. It is used when all three of these are true:
+* it is listed in `llm.chain`, e.g. `[codex_exec, anthropic_api, heuristic]`
+* `llm.anthropic.enabled: true`
+* `ANTHROPIC_API_KEY` is set
+
+It is never part of the default chain. `chain: [heuristic]` disables LLMs entirely.
 
 ## 5. Verify
 
@@ -286,7 +304,14 @@ Alternatives are `anthropic_api` (needs `ANTHROPIC_API_KEY`; the default model i
 python -m clipper check
 ```
 
-This validates Telegram, YouTube, Instagram, Twitch, codex/anthropic and the binaries. It exits non-zero on any failure.
+This validates Telegram, YouTube, Instagram, Twitch and the binaries. It also runs a **real `codex exec` smoke test**
+(with `OPENAI_API_KEY` removed) and reports whether it used your ChatGPT login, for example:
+
+```
+OK   codex      codex exec OK, used ChatGPT login (Logged in using ChatGPT; OPENAI_API_KEY unset)
+```
+
+It exits non-zero on any failure, including when codex is logged in with an API key instead of ChatGPT.
 If a platform is enabled but has no token, the poster exits with code 2 and systemd will not restart-loop it.
 Either finish that platform's credentials or set `platforms.<name>.enabled: false`.
 
@@ -333,13 +358,14 @@ cd ~/clipper && git pull && ./install.sh && sudo systemctl restart clipper.targe
 ## 7. Daily use (Telegram)
 
 * **After every publish:** a message with the campaign URL, the post URL and a **✅ Submitted** button. Submit the post on Whop, then tap the button.
+* **YouTube while unaudited:** first a 🔒 **Make public** message (Studio link + **✅ Done**). The submission message comes after you tap Done.
 * **TikTok:** the mp4 plus the caption and hashtags. Post it manually, submit it, then tap ✅.
 * **Quiet hours (01:00–09:00 Cairo):** nothing is sent. At **09:00** you get one digest (unsubmitted posts with buttons, TikToks
   to post, overnight alerts) and the **daily summary**: per-campaign clips made, posted, submitted, views and estimated earnings,
   plus the weekly audience country split (US share).
 * **Commands:**
   * `/status`: queues, paused platforms, service heartbeats
-  * `/pending`: posts waiting for submission
+  * `/pending`: posts waiting for submission, plus YouTube uploads still private
   * `/summary`
   * `/pause <platform>` and `/resume <platform>`
 * **Alerts:**

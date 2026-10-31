@@ -27,8 +27,12 @@ def test_codex_cmd_flags():
     assert cmd[-1] == "-"
 
 
-def test_codex_fake_runner_reads_last_message():
-    def runner(cmd, input, capture_output, timeout, cwd):
+def test_codex_fake_runner_reads_last_message(monkeypatch):
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-should-not-leak")
+    monkeypatch.setenv("CODEX_API_KEY", "sk-nor-this")
+
+    def runner(cmd, input, capture_output, timeout, cwd, env):
+        assert "OPENAI_API_KEY" not in env and "CODEX_API_KEY" not in env  # forces the ChatGPT login
         assert b"CANDIDATES" in input
         out = cmd[cmd.index("--output-last-message") + 1]
         schema = json.loads(open(cmd[cmd.index("--output-schema") + 1]).read())
@@ -93,3 +97,59 @@ def test_anthropic_provider_structured_output():
         AnthropicProvider(AnthropicCfg(), client=FakeAnthropic(stop="refusal")).complete("p", OUTPUT_SCHEMA)
     with pytest.raises(SelectionError):
         AnthropicProvider(AnthropicCfg(), client=FakeAnthropic(stop="max_tokens")).complete("p", OUTPUT_SCHEMA)
+
+
+from clipper.select.codex_exec import login_mode, smoke_test
+
+
+def fake_codex_runner(status_out: bytes, exec_ok: bool = True):
+    def runner(cmd, **kw):
+        assert "OPENAI_API_KEY" not in kw["env"]
+        if cmd[1:3] == ["login", "status"]:
+            return subprocess.CompletedProcess(cmd, 0, status_out, b"")
+        if not exec_ok:
+            return subprocess.CompletedProcess(cmd, 1, b"", b"Error: not logged in")
+        out = cmd[cmd.index("--output-last-message") + 1]
+        open(out, "w").write(json.dumps({"ok": True, "word": "clipper"}))
+        return subprocess.CompletedProcess(cmd, 0, b"", b"")
+    return runner
+
+
+def test_smoke_test_reports_chatgpt_login(monkeypatch):
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-x")
+    r = smoke_test(CodexCfg(), runner=fake_codex_runner(b"Logged in using ChatGPT\n"))
+    assert r.ok and r.auth_mode == "chatgpt" and "used ChatGPT login" in r.detail and "OPENAI_API_KEY unset" in r.detail
+
+
+def test_smoke_test_api_key_login_is_not_ok():
+    r = smoke_test(CodexCfg(), runner=fake_codex_runner(b"Logged in using an API key - sk-proj-***ABCD\n"))
+    assert not r.ok and r.auth_mode == "api_key" and "NOT ChatGPT" in r.detail
+
+
+def test_smoke_test_exec_failure():
+    r = smoke_test(CodexCfg(), runner=fake_codex_runner(b"Not logged in\n", exec_ok=False))
+    assert not r.ok and r.auth_mode == "not_logged_in" and "codex exec failed" in r.detail
+
+
+def test_login_mode_falls_back_to_auth_json(tmp_path):
+    (tmp_path / "auth.json").write_text(json.dumps({"OPENAI_API_KEY": None, "tokens": {"id_token": "x"}}))
+    runner = lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, b"", b"")
+    mode, _ = login_mode(CodexCfg(), runner=runner, env={"CODEX_HOME": str(tmp_path)})
+    assert mode == "chatgpt"
+
+
+def test_smoke_test_real_subprocess(tmp_path, monkeypatch):
+    fake = tmp_path / "codex"
+    fake.write_text(f"""#!{sys.executable}
+import sys, json, os
+args = sys.argv[1:]
+if args[:2] == ["login", "status"]:
+    print("Logged in using ChatGPT" if "OPENAI_API_KEY" not in os.environ else "Logged in using an API key - sk-***")
+    sys.exit(0)
+sys.stdin.read()
+open(args[args.index('--output-last-message') + 1], 'w').write(json.dumps({{"ok": True, "word": "clipper"}}))
+""")
+    fake.chmod(fake.stat().st_mode | stat.S_IEXEC)
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+    r = smoke_test(CodexCfg(binary=str(fake), timeout_s=30))
+    assert r.ok and r.auth_mode == "chatgpt", r.detail

@@ -11,6 +11,7 @@ from ..auth.youtube import YouTubeAuth
 from ..config import YouTubeCfg
 from ..errors import AuthError, PublishError, TransientError
 from .base import PostContext, PublishResult, youtube_description, youtube_title
+from .quota import QuotaGuard
 
 log = logging.getLogger(__name__)
 
@@ -34,9 +35,10 @@ class YouTubePublisher:
     platform = "youtube"
 
     def __init__(self, auth: YouTubeAuth, cfg: YouTubeCfg, service_factory: Optional[Callable[[str, str, Any], Any]] = None,
-                 sleep: Callable[[float], None] = time.sleep):
+                 sleep: Callable[[float], None] = time.sleep, quota: Optional[QuotaGuard] = None):
         self.auth = auth
         self.cfg = cfg
+        self.quota = quota
         self._factory = service_factory or self._default_factory
         self.sleep = sleep
 
@@ -45,6 +47,23 @@ class YouTubePublisher:
         from googleapiclient.discovery import build
 
         return build(name, version, credentials=creds, cache_discovery=False)
+
+    @property
+    def manual_public(self) -> bool:
+        """Unaudited API projects can only upload private videos; the owner flips them public."""
+        return not self.cfg.audited
+
+    @property
+    def privacy(self) -> str:
+        return self.cfg.privacy if self.cfg.audited else "private"
+
+    def _charge(self, units: int) -> None:
+        if self.quota is not None:
+            self.quota.charge(units)
+
+    def _require(self, units: int, what: str) -> None:
+        if self.quota is not None:
+            self.quota.require(units, what)
 
     def _service(self, name: str = "youtube", version: str = "v3") -> Any:
         return self._factory(name, version, self.auth.credentials())
@@ -77,8 +96,9 @@ class YouTubePublisher:
                 "tags": [t.lstrip("#") for t in ctx.hashtags][:15],
                 "categoryId": self.cfg.category_id,
             },
-            "status": {"privacyStatus": self.cfg.privacy, "selfDeclaredMadeForKids": False},
+            "status": {"privacyStatus": self.privacy, "selfDeclaredMadeForKids": False},
         }
+        self._require(self.cfg.upload_cost_units, "videos.insert")
         try:
             yt = self._service()
             request = yt.videos().insert(part="snippet,status", body=body, media_body=self._media(ctx.video_path))
@@ -86,6 +106,7 @@ class YouTubePublisher:
             raise self._classify(e) from None
         response = None
         retries = 0
+        self._charge(self.cfg.upload_cost_units)  # Google bills the insert even if it later fails
         while response is None:
             try:
                 _status, response = request.next_chunk()
@@ -116,6 +137,8 @@ class YouTubePublisher:
         yt = self._service()
         for i in range(0, len(video_ids), 50):
             chunk = video_ids[i:i + 50]
+            self._require(self.cfg.list_cost_units, "videos.list")
+            self._charge(self.cfg.list_cost_units)
             try:
                 resp = yt.videos().list(part="statistics", id=",".join(chunk), maxResults=50).execute()
             except HttpError as e:
@@ -124,6 +147,24 @@ class YouTubePublisher:
                 st = item.get("statistics", {})
                 out[item["id"]] = {"views": int(st.get("viewCount", 0)), "likes": int(st.get("likeCount", 0)),
                                    "comments": int(st.get("commentCount", 0))}
+        return out
+
+    def privacy_status(self, video_ids: list[str]) -> dict[str, str]:
+        """video id -> privacyStatus (used to auto-detect videos the owner made public)."""
+        from googleapiclient.errors import HttpError
+
+        out: dict[str, str] = {}
+        yt = self._service()
+        for i in range(0, len(video_ids), 50):
+            chunk = video_ids[i:i + 50]
+            self._require(self.cfg.list_cost_units, "videos.list")
+            self._charge(self.cfg.list_cost_units)
+            try:
+                resp = yt.videos().list(part="status", id=",".join(chunk), maxResults=50).execute()
+            except HttpError as e:
+                raise self._classify(e) from None
+            for item in resp.get("items", []):
+                out[item["id"]] = item.get("status", {}).get("privacyStatus", "")
         return out
 
     def audience_countries(self, start_date: str, end_date: str) -> dict[str, int]:

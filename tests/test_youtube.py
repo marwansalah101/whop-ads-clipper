@@ -58,7 +58,7 @@ class FakeAuth:
 
 def pub(script, stats=None):
     vids = FakeVideos(script, stats)
-    p = YouTubePublisher(FakeAuth(), YouTubeCfg(privacy="unlisted"), service_factory=lambda n, v, c: FakeService(vids),
+    p = YouTubePublisher(FakeAuth(), YouTubeCfg(privacy="unlisted", audited=True), service_factory=lambda n, v, c: FakeService(vids),
                          sleep=lambda s: None)
     p._media = lambda path: object()
     return p, vids

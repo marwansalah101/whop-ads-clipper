@@ -16,7 +16,9 @@ from typing import Any, Iterable, Iterator, Optional
 
 log = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
+
+MIGRATIONS = [("posts", "public_at", "REAL")]
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
@@ -106,13 +108,14 @@ CREATE TABLE IF NOT EXISTS posts (
     id INTEGER PRIMARY KEY,
     clip_id INTEGER NOT NULL REFERENCES clips(id),
     platform TEXT NOT NULL,
-    status TEXT NOT NULL DEFAULT 'queued', -- queued|publishing|published|handoff_sent|failed
+    status TEXT NOT NULL DEFAULT 'queued', -- queued|publishing|pending_public|published|handoff_sent|failed|cancelled
     external_id TEXT,
     url TEXT,
     attempts INTEGER NOT NULL DEFAULT 0,
     last_error TEXT,
     next_attempt_at REAL,
-    published_at REAL,
+    published_at REAL,                  -- upload time (counts toward caps)
+    public_at REAL,                     -- unaudited YouTube: when it was made public
     created_at REAL NOT NULL,
     updated_at REAL NOT NULL,
     UNIQUE(clip_id, platform)
@@ -215,7 +218,12 @@ class Database:
     def migrate(self) -> None:
         c = self.conn()
         c.executescript(SCHEMA)
-        c.execute("INSERT OR IGNORE INTO meta(key, value) VALUES('schema_version', ?)", (str(SCHEMA_VERSION),))
+        # additive column migrations for databases created by older versions
+        for table, col, decl in MIGRATIONS:
+            cols = {r["name"] for r in c.execute(f"PRAGMA table_info({table})")}
+            if col not in cols:
+                c.execute(f"ALTER TABLE {table} ADD COLUMN {col} {decl}")
+        c.execute("INSERT OR REPLACE INTO meta(key, value) VALUES('schema_version', ?)", (str(SCHEMA_VERSION),))
 
     # -- generic helpers ---------------------------------------------------
     def execute(self, sql: str, params: Iterable[Any] = ()) -> sqlite3.Cursor:

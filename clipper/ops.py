@@ -49,7 +49,7 @@ def check_queues(db: Database, cfg: AppConfig, now: Optional[float] = None) -> l
         oldest = db.scalar("SELECT MIN(created_at) FROM posts WHERE platform = ? AND status = 'queued'", (platform,))
         if oldest is None or now - oldest < stuck_s:
             continue
-        last_pub = db.scalar("SELECT MAX(published_at) FROM posts WHERE platform = ? AND status = 'published'", (platform,))
+        last_pub = db.scalar("SELECT MAX(published_at) FROM posts WHERE platform = ? AND status IN ('published','pending_public')", (platform,))
         if last_pub and now - last_pub < stuck_s:
             continue
         since = max(oldest, last_pub or 0)

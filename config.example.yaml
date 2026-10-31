@@ -34,8 +34,9 @@ llm:
     use_output_schema: true
     extra_args: []
   anthropic:
-    model: claude-sonnet-5-5     # needs ANTHROPIC_API_KEY in .env
-    max_tokens: 8000
+    model: claude-opus-5-5       # needs ANTHROPIC_API_KEY in .env
+    effort: medium
+    max_tokens: 16000
 
 render:
   threads: 2

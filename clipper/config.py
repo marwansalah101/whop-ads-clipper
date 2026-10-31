@@ -220,10 +220,11 @@ class CodexCfg(_Base):
 
 
 class AnthropicCfg(_Base):
-    model: str = "claude-sonnet-5-5"
-    max_tokens: int = 8000
-    timeout_s: int = 180
-    base_url: str = "https://api.anthropic.com"
+    model: str = "claude-opus-5-5"
+    effort: Literal["low", "medium", "high", "xhigh", "max"] = "medium"
+    max_tokens: int = 16000
+    timeout_s: int = 300
+    server_fallback: bool = True  # route safety refusals to a fallback model server-side
 
 
 class LLMCfg(_Base):

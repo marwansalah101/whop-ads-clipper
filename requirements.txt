@@ -12,3 +12,4 @@ google-auth>=2.28
 google-auth-oauthlib>=1.2
 streamlink>=6.7
 yt-dlp>=2024.8.6
+anthropic>=2.0

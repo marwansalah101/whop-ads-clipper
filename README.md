@@ -1,0 +1,2 @@
+# whop-ads-clipper
+

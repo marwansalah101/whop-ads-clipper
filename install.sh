@@ -1,0 +1,122 @@
+#!/usr/bin/env bash
+# clipper installer for Ubuntu 22.04 (ARM64 / Oracle Ampere A1; amd64 also works).
+# Idempotent: safe to re-run after `git pull`.
+#
+#   ./install.sh                 # system deps, venv, codex, cloudflared, whisper model, systemd units
+#   ./install.sh --no-codex      # skip the codex CLI
+#   ./install.sh --enable        # also enable + start clipper.target (after config/tokens are ready)
+set -euo pipefail
+
+DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+RUN_USER="${SUDO_USER:-$(id -un)}"
+RUN_HOME="$(getent passwd "$RUN_USER" | cut -d: -f6)"
+WITH_CODEX=1
+ENABLE=0
+for arg in "$@"; do
+  case "$arg" in
+    --no-codex) WITH_CODEX=0 ;;
+    --enable) ENABLE=1 ;;
+    -h|--help) sed -n '2,9p' "$0"; exit 0 ;;
+    *) echo "unknown option: $arg" >&2; exit 2 ;;
+  esac
+done
+
+log() { printf '\n\033[1;34m==> %s\033[0m\n' "$*"; }
+warn() { printf '\033[1;33mWARN: %s\033[0m\n' "$*" >&2; }
+SUDO=""
+[ "$(id -u)" -ne 0 ] && SUDO="sudo"
+
+ARCH="$(dpkg --print-architecture)"   # arm64 | amd64
+case "$ARCH" in
+  arm64) CF_ARCH=arm64; CODEX_TRIPLE=aarch64-unknown-linux-musl ;;
+  amd64) CF_ARCH=amd64; CODEX_TRIPLE=x86_64-unknown-linux-musl ;;
+  *) echo "unsupported architecture $ARCH" >&2; exit 1 ;;
+esac
+. /etc/os-release
+[ "${VERSION_ID:-}" = "22.04" ] || warn "tested on Ubuntu 22.04, this is ${PRETTY_NAME:-unknown}"
+
+log "System packages"
+$SUDO apt-get update -y
+$SUDO DEBIAN_FRONTEND=noninteractive apt-get install -y software-properties-common ca-certificates curl git \
+  ffmpeg fonts-dejavu-core build-essential pkg-config sqlite3
+if ! command -v python3.11 >/dev/null 2>&1; then
+  log "Python 3.11 (deadsnakes PPA)"
+  $SUDO add-apt-repository -y ppa:deadsnakes/ppa
+  $SUDO apt-get update -y
+fi
+$SUDO DEBIAN_FRONTEND=noninteractive apt-get install -y python3.11 python3.11-venv python3.11-dev
+ffmpeg -hide_banner -filters 2>/dev/null | grep -q " ass " || warn "ffmpeg lacks the 'ass' filter (libass); captions will fail"
+
+log "cloudflared ($CF_ARCH)"
+if ! command -v cloudflared >/dev/null 2>&1; then
+  tmp="$(mktemp -d)"
+  curl -fsSL -o "$tmp/cloudflared.deb" \
+    "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-${CF_ARCH}.deb"
+  $SUDO dpkg -i "$tmp/cloudflared.deb"
+  rm -rf "$tmp"
+fi
+cloudflared --version || true
+
+if [ "$WITH_CODEX" -eq 1 ]; then
+  log "codex CLI ($CODEX_TRIPLE)"
+  if ! command -v codex >/dev/null 2>&1; then
+    tmp="$(mktemp -d)"
+    if curl -fsSL -o "$tmp/codex.tgz" \
+        "https://github.com/openai/codex/releases/latest/download/codex-${CODEX_TRIPLE}.tar.gz"; then
+      tar -xzf "$tmp/codex.tgz" -C "$tmp"
+      bin="$(find "$tmp" -maxdepth 2 -type f -name 'codex*' ! -name '*.tgz' | head -n1)"
+      $SUDO install -m 0755 "$bin" /usr/local/bin/codex
+    else
+      warn "could not download codex; install it later (npm i -g @openai/codex) or use llm.provider: heuristic/anthropic_api"
+    fi
+    rm -rf "$tmp"
+  fi
+  command -v codex >/dev/null 2>&1 && codex --version || true
+fi
+
+log "Python virtualenv"
+cd "$DIR"
+[ -d .venv ] || python3.11 -m venv .venv
+.venv/bin/pip install --upgrade pip wheel
+.venv/bin/pip install -r requirements.txt
+
+log "Directories, config and secrets files"
+mkdir -p data tokens
+chmod 700 data tokens
+[ -f config.yaml ] || { cp config.example.yaml config.yaml; echo "created config.yaml (edit it)"; }
+if [ ! -f .env ]; then cp .env.example .env; echo "created .env (fill in secrets)"; fi
+chmod 600 .env
+[ -n "${SUDO_USER:-}" ] && chown -R "$RUN_USER:$RUN_USER" "$DIR/data" "$DIR/tokens" "$DIR/.env" "$DIR/config.yaml" "$DIR/.venv"
+
+log "Pre-downloading the whisper model (base.en, int8)"
+sudo -u "$RUN_USER" "$DIR/.venv/bin/python" - <<'PY' || warn "model download failed; it will be fetched on first use"
+from faster_whisper import WhisperModel
+WhisperModel("base.en", device="cpu", compute_type="int8", download_root="data/models")
+print("whisper model ready")
+PY
+
+log "systemd units"
+for f in systemd/clipper-*.service systemd/clipper.target; do
+  sed -e "s|@USER@|$RUN_USER|g" -e "s|@DIR@|$DIR|g" -e "s|@HOME@|$RUN_HOME|g" "$f" \
+    | $SUDO tee "/etc/systemd/system/$(basename "$f")" >/dev/null
+done
+$SUDO mkdir -p /etc/systemd/journald.conf.d
+$SUDO cp systemd/journald-clipper.conf /etc/systemd/journald.conf.d/clipper.conf
+$SUDO systemctl restart systemd-journald || true
+$SUDO systemctl daemon-reload
+
+if [ "$ENABLE" -eq 1 ]; then
+  log "Enabling and starting clipper.target"
+  $SUDO systemctl enable --now clipper.target
+  $SUDO systemctl --no-pager status 'clipper-*' || true
+fi
+
+cat <<EOF
+
+Installed. Next steps (see README.md):
+  1. edit $DIR/config.yaml and $DIR/.env
+  2. credentials:  .venv/bin/python -m clipper.auth telegram   (+ youtube on your laptop, instagram, codex login)
+  3. verify:       .venv/bin/python -m clipper check
+  4. start:        sudo systemctl enable --now clipper.target
+  5. logs:         journalctl -u 'clipper-*' -f      (also $DIR/data/logs/)
+EOF

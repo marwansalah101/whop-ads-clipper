@@ -1,0 +1,142 @@
+# clipper configuration. Copy to config.yaml and edit. Changes are hot-reloaded
+# (an invalid edit is rejected and logged; the previous config stays active).
+# Secrets do NOT go here: they live in .env and tokens/.
+
+owner:
+  tz: Africa/Cairo
+  quiet_hours: "01:00-09:00"     # no Telegram messages; batched into the digest
+  digest_time: "09:00"           # daily digest + summary (owner tz)
+
+posting:
+  tz: America/New_York
+  windows: ["11:00-14:00", "18:00-23:00"]
+  max_per_day: 6                 # per platform
+  min_gap_minutes: 90            # between posts on the same platform
+  max_attempts: 3
+
+paths:
+  data_dir: data                 # relative to this file
+  tokens_dir: tokens
+
+transcribe:
+  model: base.en
+  compute_type: int8
+  threads: 2
+
+llm:
+  provider: codex_exec           # codex_exec | anthropic_api | heuristic
+  batch_interval_min: 30
+  max_batch: 40
+  codex:
+    binary: codex
+    model: null                  # null = codex default for your ChatGPT plan
+    timeout_s: 300
+    use_output_schema: true
+    extra_args: []
+  anthropic:
+    model: claude-sonnet-5-5     # needs ANTHROPIC_API_KEY in .env
+    max_tokens: 8000
+
+render:
+  threads: 2
+  preset: veryfast
+  crf: 21
+  font: "DejaVu Sans"
+  fonts_dir: null
+  loudnorm_i: -14
+  max_file_mb: 45                # keeps TikTok handoff under Telegram's 50 MB bot limit
+  facecam_ratio: 0.4             # live split layout: top share for facecam
+  hook_seconds: 3
+
+gate:
+  max_silence_ratio: 0.5
+  min_words_live: 10
+  transcript_similarity: 0.8
+  min_start_shift_s: 5
+  max_range_overlap: 0.75
+
+live:
+  poll_interval_s: 60
+  segment_s: 10
+  buffer_minutes: 15
+  buffer_max_mb: 2500            # hard cap per streamer buffer
+  quality: "720p60,720p,best"
+  pre_s: 40
+  post_s: 20
+  z_threshold: 3.0
+  merge_s: 45
+  max_per_hour: 6
+
+platforms:
+  youtube:
+    enabled: true
+    privacy: unlisted            # public | unlisted | private  (start unlisted while testing)
+    category_id: "24"
+  instagram:
+    enabled: true
+    api_version: v23.0
+  tiktok:
+    enabled: true                # manual: mp4 + caption delivered via Telegram
+
+serve:                           # file server for Instagram's video_url fetch
+  bind: 127.0.0.1
+  port: 8787
+  public_base_url: null          # e.g. https://clips.example.com for a named tunnel; null = quick tunnel
+  quick_tunnel: true
+
+tracking:
+  interval_h: 6
+  lookback_days: 30
+  audience_every_days: 7
+
+ops:
+  disk_alert_pct: 85
+  keep_rendered_days: 7
+  queue_stuck_h: 6
+  capture_down_min: 10
+  alert_cooldown_h: 6
+
+campaigns:
+  - name: example-trailer
+    campaign_url: https://whop.com/your-campaign-page
+    active: false
+    source_mode: file
+    source:
+      url: https://example.com/approved/trailer.mp4   # or  path: /srv/footage/podcast/
+    rate_per_1k: {youtube: 1.0, instagram: 1.0, tiktok: 1.0}
+    min_payout: 1.0
+    max_payout: 500
+    allowed_platforms: [youtube, instagram, tiktok]
+    rules:
+      min_s: 15
+      max_s: 45
+      required_tags: ["#ExampleMovie"]
+      required_text: []
+      banned_words: []
+      keep_original_audio: true
+    layout: blur_fit             # auto | blur_fit | center_crop | split
+    max_clips_per_day: 4
+    max_variants: 12
+    submit_window_sensitive: false
+
+  - name: example-streamer
+    campaign_url: https://whop.com/your-other-campaign
+    active: false
+    source_mode: live_twitch
+    source:
+      streamers: [some_streamer]
+    rate_per_1k: {youtube: 0.5, instagram: 0.5, tiktok: 0.8}
+    min_payout: 0
+    max_payout: 300
+    allowed_platforms: [youtube, instagram, tiktok]
+    rules:
+      min_s: 20
+      max_s: 60
+      required_tags: ["#somestreamer"]
+      required_text: ["@somestreamer"]
+      banned_words: []
+      keep_original_audio: false
+    facecam_crop: {x: 0.0, y: 0.0, w: 0.25, h: 0.28}
+    content_crop: {x: 0.125, y: 0.0, w: 0.75, h: 1.0}
+    max_clips_per_day: 6
+    submit_window_sensitive: true

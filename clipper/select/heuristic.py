@@ -1,0 +1,91 @@
+"""No-LLM selector: rank by chat/audio score, template hook, transcript caption."""
+from __future__ import annotations
+
+import re
+
+from .base import HOOK_MAX_WORDS, CampaignBrief, CandidateInfo, Decision, contains_banned, enforce_quota, norm_tag
+
+TEMPLATES = {
+    "standard": ["You have to see this", "This moment changed everything", "Nobody saw this coming"],
+    "punch_in": ["Look closer at this", "Nobody expected this moment", "Did you catch that?"],
+    "wait_for_it": ["Wait for it...", "Keep watching until the end", "Wait for the ending"],
+    "text_theory": ["Theory: this changes everything", "Did anyone else notice this?", "This detail explains everything"],
+    "slowmo_detail": ["Watch this frame closely", "The detail you missed", "Slow it down. Look."],
+    "live": ["{streamer} could not believe this", "Chat went crazy over this", "{streamer} lost it here"],
+}
+
+_TS_PREFIX = re.compile(r"\[\d+(?:\.\d+)?\]\s*")
+_SENT_SPLIT = re.compile(r"(?<=[.!?])\s+")
+
+
+def plain_text(transcript: str) -> str:
+    return " ".join(_TS_PREFIX.sub("", transcript).split())
+
+
+def _pick_template(c: CandidateInfo, banned: list[str]) -> str:
+    key = "live" if c.source_mode == "live_twitch" else c.edit_style
+    opts = TEMPLATES.get(key, TEMPLATES["standard"])
+    for i in range(len(opts)):
+        h = opts[(c.id + i) % len(opts)].format(streamer=(c.streamer or "He").capitalize())
+        if not contains_banned(h, banned):
+            return h
+    return "Watch this"
+
+
+def make_hook(c: CandidateInfo, banned: list[str]) -> str:
+    text = plain_text(c.transcript)
+    if c.source_mode != "live_twitch" and c.edit_style in ("standard", "punch_in"):
+        for sent in _SENT_SPLIT.split(text):
+            words = sent.split()
+            if sent.endswith(("?", "!")) and 3 <= len(words) <= HOOK_MAX_WORDS and not contains_banned(sent, banned):
+                return sent
+    return _pick_template(c, banned)
+
+
+def make_caption(c: CandidateInfo, b: CampaignBrief) -> str:
+    text = plain_text(c.transcript)
+    first = ""
+    for sent in _SENT_SPLIT.split(text):
+        if 4 <= len(sent.split()) and not contains_banned(sent, b.banned_words):
+            first = sent
+            break
+    if len(first) > 140:
+        first = first[:137].rsplit(" ", 1)[0] + "..."
+    if not first:
+        first = "Wait until you see how this plays out." if c.edit_style == "wait_for_it" else "This one is worth the watch."
+    parts = [first] + [rt for rt in b.required_text if rt.lower() not in first.lower()]
+    return " ".join(parts).strip()
+
+
+def make_hashtags(b: CampaignBrief) -> list[str]:
+    tags: list[str] = []
+    for t in list(b.required_tags) + list(b.extra_hashtags) + ["#viral", "#fyp"]:
+        nt = norm_tag(t)
+        if nt and nt.lower() not in {x.lower() for x in tags} and not contains_banned(nt, b.banned_words):
+            tags.append(nt)
+    return tags[:8] if len(b.required_tags) <= 8 else tags
+
+
+def choose_range(c: CandidateInfo, b: CampaignBrief) -> tuple[float, float] | None:
+    avail = c.win_end - c.win_start
+    if avail < b.min_s - 0.05:
+        return None
+    length = min(avail, b.max_s)
+    peak = c.peak_t if c.peak_t is not None else (c.win_start + c.win_end) / 2
+    lead = 0.6 if c.edit_style == "wait_for_it" else 0.4
+    start = max(c.win_start, min(peak - lead * length, c.win_end - length))
+    return round(start, 2), round(start + length, 2)
+
+
+def heuristic_decisions(cands: list[CandidateInfo], briefs: dict[str, CampaignBrief]) -> list[Decision]:
+    ranked = sorted(cands, key=lambda c: (-c.score, c.id))
+    decisions = []
+    for c in ranked:
+        b = briefs[c.campaign]
+        rng = choose_range(c, b)
+        if rng is None:
+            decisions.append(Decision(candidate_id=c.id, keep=False))
+            continue
+        decisions.append(Decision(candidate_id=c.id, keep=True, start=rng[0], end=rng[1],
+                                  hook=make_hook(c, b.banned_words), caption=make_caption(c, b), hashtags=make_hashtags(b)))
+    return enforce_quota(decisions, cands, briefs)

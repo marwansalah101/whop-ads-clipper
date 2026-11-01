@@ -94,12 +94,14 @@ stage and warns above 1.4 GiB.
    limits you to 6 uploads a day; the posting cap is. `videos.list` costs 1 unit. The costs are
    config values (`platforms.youtube.upload_cost_units`, `list_cost_units`, `daily_quota_units`) and a
    quota guard tracks spending per Pacific-time day. See §5.
-4. **Instagram:** the Reels publishing flow (container, then status poll, then `media_publish`) needs a
-   **professional** (Business or Creator) account and the scopes `instagram_business_basic`,
-   `instagram_business_content_publish` and `instagram_business_manage_insights`. Long-lived
-   tokens last 60 days and can only be refreshed after they are at least 24 hours old.
-   Media-level `plays` was replaced by **`views`**. The code asks for `views` and falls back to `plays`.
-   `follower_demographics` (country split) needs at least 100 followers.
+4. **Instagram:** clipper now uses a Meta **Unified-login** token (system user or user) on
+   `graph.facebook.com/{version}/{ig_user_id}/...` (see §7). Reels publishing is a container, then a
+   status poll, then `media_publish`. It needs a **professional** account linked to a Facebook Page, plus
+   `instagram_content_publish` and `instagram_manage_insights`, and in practice `instagram_basic`,
+   `pages_show_list` and `pages_read_engagement`. Media-level `plays` was replaced by **`views`**; the
+   code asks for `views` and falls back to `plays`. `follower_demographics` (country split) needs at
+   least 100 followers. The older Instagram-Login host (`graph.instagram.com`, 60-day tokens refreshed
+   after they are 24 h old) remains as a fallback, used only when the token file says so.
 5. **Host:** the target is AWS EC2 **t4g.small** (§3, §6). It costs about $0.0168/h on demand in us-east-1,
    about $12/month, plus gp3 storage and the public IPv4 address. The t4g free trial ended on 31 Dec 2024.
    *Other hosts:* any ARM64 or x86-64 Ubuntu 24.04 machine with at least 2 GiB RAM works. On hosts with
@@ -187,3 +189,33 @@ stage and warns above 1.4 GiB.
   * A named tunnel runs as its own `cloudflared` service and isn't counted.
 * **Swap:** `install.sh` creates a 4 GiB `/swapfile` if the box has less than 3.5 GiB of swap, and sets
   `vm.swappiness=10`, so swap is used under pressure, not routinely.
+
+## 7. Instagram via Meta Unified-login / system-user token (2026-11-01)
+
+* **`debug_token`** (`GET graph.facebook.com/{v}/debug_token?input_token=…&access_token={app_id}|{app_secret}`)
+  returns `type`, `is_valid`, `app_id`, `expires_at`, `data_access_expires_at` and `scopes`. Meta's reference only
+  describes the type as "app or user token". `SYSTEM_USER` and `expires_at: 0` (never expires) are widely seen in
+  practice but not documented on that page (**unverified**). clipper accepts `SYSTEM_USER` or `USER` and treats
+  `expires_at == 0` as non-expiring: no refresh job, no expiry alert.
+* **Finding the IG account id:**
+  * The documented route is `GET /me/accounts?fields=instagram_business_account{id,username}`, which needs
+    `pages_show_list` and the Page assigned to the system user.
+  * **`me/instagram_accounts` is not documented anywhere I could find.** It's tried second as you asked, and an
+    error there is tolerated.
+  * Third fallback: the documented Business-scoped edge, `me/businesses`, then `{business-id}/instagram_accounts`.
+    Ids from that edge may be ad-account Instagram ids, not IG User ids (**unverified**).
+  * If nothing matches, the CLI asks for `--ig-user-id`.
+* **Endpoints on graph.facebook.com** (same request and response shapes as the Instagram-Login host):
+  `{ig}/media` (REELS, `video_url`), `{container}?fields=status_code`, `{ig}/media_publish`,
+  `{ig}/content_publishing_limit`, `{media}/insights?metric=views` and
+  `{ig}/insights?metric=follower_demographics&breakdown=country`. `GET /me` on this host returns the (system)
+  user, not the IG account, so the username comes from `GET /{ig_user_id}?fields=username`.
+* **App credentials:** `debug_token` needs the Meta app's id and secret (`META_APP_ID` / `META_APP_SECRET`). That's
+  the Facebook app id, which differs from the separate "Instagram app ID" used by Instagram Login.
+  `IG_APP_ID` / `IG_APP_SECRET` are accepted as a fallback.
+* **Redirect URL:** Meta requires valid OAuth redirect URIs to be HTTPS on a real domain. `localhost` is
+  rejected, so the README uses your tunnel hostname.
+* **Expiry handling:**
+  * A system-user token set to "Never" reports `expires_at` 0.
+  * A user token typically lasts about 60 days, and its `data_access_expires_at` about 90 days.
+  * clipper alerts 7 days before `expires_at`. At expiry the API returns error 190, which pauses the Instagram queue.

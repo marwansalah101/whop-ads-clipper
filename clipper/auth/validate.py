@@ -57,9 +57,13 @@ def validate_all(cfg: AppConfig, db: Database, refresh: bool = True) -> list[Che
         try:
             from ..post.instagram import build_instagram
 
+            from .instagram import describe
+
             ig, _ = build_instagram(cfg, db)
-            ok, detail = validate_publisher("instagram", ig)
+            ok, detail = describe(ig.auth, cfg.platforms.instagram.api_version)
             out.append(CheckResult("instagram", ok, detail))
+        except TransientError as e:
+            out.append(CheckResult("instagram", False, f"could not reach the Graph API: {e}"))
         except AuthError as e:
             out.append(CheckResult("instagram", False, str(e)))
     # twitch (only if live campaigns exist)

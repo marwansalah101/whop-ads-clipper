@@ -117,7 +117,7 @@ nano ~/clipper/.env
 |---|---|---|
 | `TELEGRAM_BOT_TOKEN` | always | Telegram → @BotFather → `/newbot` |
 | `TWITCH_CLIENT_ID`, `TWITCH_CLIENT_SECRET` | live_twitch campaigns | https://dev.twitch.tv/console/apps → Register (category: Application Integration, redirect `http://localhost`) |
-| `IG_APP_ID`, `IG_APP_SECRET`, `IG_REDIRECT_URI` | Instagram | Meta app → Instagram → *API setup with Instagram login* (see 4.3) |
+| `META_APP_ID`, `META_APP_SECRET` | Instagram | Meta app → App settings → Basic (used for `debug_token`; see 4.3) |
 | `ANTHROPIC_API_KEY` | only if you opt in to `anthropic_api` (see 4.5) | https://console.anthropic.com |
 
 Secrets live only in `.env` and `tokens/`. Both are git-ignored, and the logs redact token values.
@@ -222,36 +222,80 @@ When the command prompts you, send any message to your bot from your own Telegra
 > config (`upload_cost_units`, `list_cost_units`, `daily_quota_units`), and a guard defers uploads when the
 > Pacific-time day's budget is spent.
 
-### 4.3 Instagram (Instagram API with Instagram Login)
+### 4.3 Instagram (Meta "Unified login" token on graph.facebook.com)
 
-1. The Instagram account must be **Professional** (Business or Creator).
-2. At https://developers.facebook.com:
-   * **Create app** (type *Business*), then add the **Instagram** product and open **API setup with Instagram login**.
-   * Add your IG account as an **Instagram tester** and accept the invite in the IG app (Settings → Website permissions → Apps and websites).
-   * Copy the **Instagram app ID/secret** into `.env` as `IG_APP_ID` and `IG_APP_SECRET`.
-   * Add a redirect URI, for example `https://localhost/`, and put the same value in `IG_REDIRECT_URI`.
-3. Get a long-lived token. Pick one option:
+clipper publishes Reels and reads insights through `graph.facebook.com/{version}/{ig_user_id}/...` with a
+**system-user token** (recommended: it can be set to never expire) or a user token.
 
-   * **Short-lived token from the dashboard** ("Generate token"):
-
-     ```bash
-     python -m clipper.auth instagram --short-token <TOKEN>
-     ```
-
-   * **OAuth code flow:** this prints a URL. Approve it, then paste the URL you were redirected to:
-
-     ```bash
-     python -m clipper.auth instagram
-     ```
-
-   Either option saves `tokens/instagram.json`. The poster refreshes the token every 30 days (long-lived tokens last 60).
-   If a refresh fails, the Instagram queue is paused, clips are kept and you get an alert. To refresh by hand:
+1. The Instagram account must be **Professional** (Business or Creator) and linked to a Facebook Page you manage.
+2. At https://developers.facebook.com, **Create app** (type *Business*) and add the **Instagram** product.
+3. **Redirect URL on a real HTTPS domain.** Under the app's login settings, add a valid OAuth redirect URI on a domain you
+   control, for example `https://clips.example.com/auth/callback`. Meta rejects `localhost` and plain `http` URLs.
+   The page doesn't need to do anything; it only has to be an HTTPS URL on your domain. Your named Cloudflare Tunnel
+   hostname (§4.4) works.
+4. **Instagram Tester.** In **App roles → Roles → Instagram Testers**, add your IG account. Then accept the invite in the
+   Instagram app under *Settings → Website permissions → Apps and websites → Tester invites*. Skip this step if the app
+   is Live.
+5. **Generate access tokens.** Use either the app dashboard's **Generate access tokens** button, or
+   **Business settings → Users → System users → Add**:
+   * Give the system user the Page and the Instagram account as assets.
+   * Click **Generate new token** and pick the app.
+   * Choose **Never** for token expiration.
+   * Tick these permissions: `instagram_basic`, `instagram_content_publish`, `instagram_manage_insights`,
+     `pages_show_list`, `pages_read_engagement` and `business_management`.
+6. Put the Meta **App ID / App secret** (App settings → Basic) into `.env` as `META_APP_ID` and `META_APP_SECRET`.
+   clipper uses them for `debug_token`. `IG_APP_ID` / `IG_APP_SECRET` are accepted as a fallback.
+7. Store the token:
 
    ```bash
-   python -m clipper.auth instagram --refresh
+   python -m clipper.auth instagram --token <TOKEN>
    ```
 
-Scopes requested: `instagram_business_basic`, `instagram_business_content_publish` and `instagram_business_manage_insights`.
+   If clipper can't find the account automatically, pass its id:
+
+   ```bash
+   python -m clipper.auth instagram --token <TOKEN> --ig-user-id <IG_USER_ID>
+   ```
+
+   The command:
+   * checks the token with `debug_token` and accepts type `SYSTEM_USER` or `USER`
+   * finds the IG account id through `me/accounts{instagram_business_account}`, then `me/instagram_accounts`, then the
+     Business's `instagram_accounts`
+   * saves the token, `ig_user_id` and `host=graph.facebook.com` to `tokens/instagram.json` (mode 600)
+   * warns about any missing scopes
+8. `python -m clipper check` prints the IG username, token type, expiry and any missing required scopes
+   (`instagram_content_publish`, `instagram_manage_insights`), for example:
+
+   ```
+   OK   instagram  @clipsacct · token SYSTEM_USER · expires never · missing scopes: none
+   ```
+
+**Expiry:**
+
+* `expires_at == 0` (a never-expiring system-user token): nothing is scheduled.
+* Otherwise you get an alert **7 days before expiry**. When the token expires, the Instagram queue pauses and clips are kept.
+* To replace a token, generate a new one, re-run `--token`, then send `/resume instagram`. Unified tokens are regenerated, not refreshed.
+
+<details><summary>Legacy: Instagram API with Instagram Login (graph.instagram.com)</summary>
+
+This route is used only if `tokens/instagram.json` has `host: graph.instagram.com`, or was written by an older version with
+no `host` field. It needs `IG_APP_ID`, `IG_APP_SECRET` and `IG_REDIRECT_URI`. Store the token with one of:
+
+```bash
+python -m clipper.auth instagram --short-token <TOKEN>
+```
+
+```bash
+python -m clipper.auth instagram
+```
+
+The poster refreshes this token every 30 days. You can also refresh it by hand:
+
+```bash
+python -m clipper.auth instagram --refresh
+```
+
+</details>
 
 ### 4.4 Cloudflare Tunnel (serves the mp4 to Instagram)
 

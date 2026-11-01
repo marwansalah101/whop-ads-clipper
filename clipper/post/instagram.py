@@ -1,4 +1,7 @@
-"""Instagram Reels via the Instagram API with Instagram Login (video_url container flow)."""
+"""Instagram Reels via graph.facebook.com/{version}/{ig_user_id}/... (Unified-login token).
+
+The Instagram-Login host (graph.instagram.com) is used only when tokens/instagram.json says so.
+"""
 from __future__ import annotations
 
 import logging
@@ -8,7 +11,7 @@ from typing import Any, Callable, Optional
 import httpx
 
 from ..alerts import alert
-from ..auth.instagram import GRAPH, InstagramAuth, _check
+from ..auth.instagram import EXPIRY_ALERT_S, InstagramAuth, _check, fmt_expiry
 from ..config import AppConfig, InstagramCfg
 from ..db import Database
 from ..errors import AuthError, PublishError, TransientError
@@ -32,7 +35,7 @@ class InstagramPublisher:
 
     @property
     def base(self) -> str:
-        return f"{GRAPH}/{self.cfg.api_version}"
+        return self.auth.base(self.cfg.api_version)
 
     def _get(self, path: str, what: str, **params: Any) -> dict:
         try:
@@ -49,7 +52,10 @@ class InstagramPublisher:
         return _check(r, what)
 
     def whoami(self) -> str:
-        me = self._get("me", "me", fields="user_id,username")
+        if self.auth.is_unified:  # /me on graph.facebook.com is the (system) user, not the IG account
+            me = self._get(self.auth.ig_user_id, "ig user", fields="username")
+        else:
+            me = self._get("me", "me", fields="user_id,username")
         return f"@{me.get('username')}"
 
     def quota(self) -> tuple[int, int]:
@@ -151,6 +157,34 @@ def refresh_job(db: Database, cfg: AppConfig, auth: InstagramAuth, now: float) -
               cfg.ops.alert_cooldown_h)
 
 
+def expiry_job(db: Database, cfg: AppConfig, auth: InstagramAuth, now: float) -> None:
+    """Unified-login tokens with an expiry: alert 7 days before (they are regenerated, not refreshed)."""
+    try:
+        expires = auth.expires_at
+    except AuthError:
+        return
+    if not expires:
+        return
+    left = expires - now
+    if left <= 0:
+        db.pause_platform("instagram", "auth: Instagram token expired")
+        alert(db, "auth:instagram", "Instagram token has EXPIRED. Queue paused, clips kept. Generate a new token, run "
+                                    "`python -m clipper.auth instagram --token <TOKEN>`, then /resume instagram.",
+              cfg.ops.alert_cooldown_h)
+    elif left < EXPIRY_ALERT_S:
+        alert(db, "ig_expiry", f"Instagram token expires in {left / 86400:.1f} days ({fmt_expiry(expires)}). "
+                               "Generate a new one and run `python -m clipper.auth instagram --token <TOKEN>`.",
+              cfg.ops.alert_cooldown_h)
+
+
+def maintenance_jobs(db: Database, cfg: AppConfig, auth: InstagramAuth) -> list:
+    if not auth.is_unified:
+        return [("ig_token_refresh", 24 * 3600, lambda now: refresh_job(db, cfg, auth, now))]
+    if auth.expires_at == 0:
+        return []  # never-expiring system-user token: nothing to refresh or watch
+    return [("ig_token_expiry", 12 * 3600, lambda now: expiry_job(db, cfg, auth, now))]
+
+
 def build_instagram(cfg: AppConfig, db: Database) -> tuple[InstagramPublisher, list]:
     auth = InstagramAuth(cfg.tokens_dir)
     if not auth.exists():
@@ -158,4 +192,4 @@ def build_instagram(cfg: AppConfig, db: Database) -> tuple[InstagramPublisher, l
     fs = FileServer(cfg.serve.bind, cfg.serve.port, cfg.data_dir / "serve")
     tunnel = Tunnel(cfg.serve, lambda: fs.port)
     pub = InstagramPublisher(auth, cfg.platforms.instagram, fs, tunnel)
-    return pub, [("ig_token_refresh", 24 * 3600, lambda now: refresh_job(db, cfg, auth, now))]
+    return pub, maintenance_jobs(db, cfg, auth)

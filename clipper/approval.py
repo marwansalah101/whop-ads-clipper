@@ -217,7 +217,7 @@ def new_headline(clip: dict, camp: Campaign, cfg: AppConfig, providers: list[LLM
 
     def problems(h: str) -> list[str]:
         h = " ".join(h.split())
-        probs = headline_problems(h, people, spoken, cfg.render.headline_max_chars, cfg.render.headline_max_lines)
+        probs = headline_problems(h, people, spoken, cfg.headline.max_chars, cfg.headline.max_lines)
         if h.lower() == " ".join(clip["hook"].split()).lower():
             probs.append("same as the current headline")
         bad = contains_banned(h, camp.rules.banned_words)

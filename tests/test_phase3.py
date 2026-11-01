@@ -70,7 +70,7 @@ def test_caption_rules():
 
 
 def _brief(**kw):
-    return CampaignBrief("c", 10, 20, ["#Tag"], [], [], 3, brief="Promote the new season. Keep it family friendly.",
+    return CampaignBrief("c", 10, 20, ["#Tag"], [], ["banned"], 3, brief="Promote the new season. Keep it family friendly.",
                          caption_format=FMT, **kw)
 
 
@@ -94,13 +94,13 @@ def test_heuristic_caption_follows_caption_format():
 
 
 def test_failing_caption_regenerated_once_then_dropped():
-    bad = {"candidate_id": 1, "keep": True, "start": 5, "end": 20, "hook": "What a moment", "caption": "No tag",
+    bad = {"candidate_id": 1, "keep": True, "start": 5, "end": 20, "hook": "What a moment", "caption": "This one is banned",
            "hashtags": ["#Tag"], "segments": [], "ref_id": ""}
     good = dict(bad, candidate_id=2, caption="Huge. @brand\n#ad")
     p = FakeProvider([json.dumps({"decisions": [bad, good]}), json.dumps({"decisions": [bad]})])
     ds = {d.candidate_id: d for d in llm_select(p, [_cand(1), _cand(2)], {"c": _brief()})}
     assert ds[2].keep and not ds[1].keep
-    assert "disclosure" in p.prompts[1] and "mention" in p.prompts[1]
+    assert "banned word" in p.prompts[1]
 
 
 # ------------------------------------------------------------------------------ gate

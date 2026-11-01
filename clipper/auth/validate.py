@@ -86,8 +86,8 @@ def check_render(cfg: AppConfig) -> list[CheckResult]:
     from ..headline import EMOJI_FONT_CANDIDATES, TEXT_FONT_CANDIDATES, find_font
 
     dirs = (Path(cfg.data_dir) / "fonts",)
-    text = find_font(cfg.render.headline_font, TEXT_FONT_CANDIDATES, dirs)
-    emoji = find_font(cfg.render.emoji_font, EMOJI_FONT_CANDIDATES)
+    text = find_font(cfg.headline.font, TEXT_FONT_CANDIDATES, dirs)
+    emoji = find_font(cfg.headline.emoji_font, EMOJI_FONT_CANDIDATES)
     try:
         from PIL import features
 

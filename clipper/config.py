@@ -321,12 +321,7 @@ class RenderCfg(_Base):
     hook_seconds: float = 3.0
     caption_words_per_line: int = 3
     timeout_s: int = 1800
-    # "headline" style
-    headline_font: Optional[str] = None     # path; default: TikTok Sans SemiBold, then Inter SemiBold, then DejaVu Bold
-    emoji_font: Optional[str] = None        # path; default: Noto Color Emoji
-    headline_size: int = 52
-    headline_max_chars: int = 26
-    headline_max_lines: int = 3
+    # "headline" style (the headline block itself is configured in the top-level `headline:` section)
     fg_center: float = 0.52                 # foreground vertical centre (fraction of height)
     fg_max_height: int = 1200
     bg_darken: float = 0.15
@@ -339,6 +334,22 @@ class RenderCfg(_Base):
     reveal_zoom: float = 0.85
     captions_model: str = "small.en"
     face_model: Optional[str] = None        # YuNet onnx; default data/models/face_detection_yunet_2023mar.onnx
+
+
+class HeadlineCfg(_Base):
+    """The headline block: one merged white shape (TikTok text-background style) with black text."""
+    font_px: int = Field(default=66, ge=24, le=140)       # at 1080 px width
+    weight: int = Field(default=600, ge=100, le=900)      # variable-font weight (600 SemiBold, 700 Bold)
+    pad_x: int = Field(default=24, ge=0)
+    pad_y: int = Field(default=10, ge=0)                  # per line; lines overlap so the block has no gaps
+    radius: int = Field(default=20, ge=0)                 # outer corners and joins between lines
+    line_height: float = Field(default=1.12, ge=0.9, le=2.0)  # x font_px
+    max_chars: int = Field(default=22, ge=8)              # per line, balanced breaks
+    max_lines: int = Field(default=3, ge=1, le=4)
+    min_lines: int = Field(default=2, ge=1, le=4)         # short headlines still break into 2 lines
+    overlap_px: int = 12                                  # block bottom overlaps the video top by this much
+    font: Optional[str] = None        # path; default TikTok Sans (install.sh), then Inter SemiBold, then DejaVu Bold
+    emoji_font: Optional[str] = None  # path; default Noto Color Emoji
 
 
 class GateCfg(_Base):
@@ -474,6 +485,7 @@ class AppConfig(_Base):
     transcribe: TranscribeCfg = Field(default_factory=TranscribeCfg)
     llm: LLMCfg = Field(default_factory=LLMCfg)
     render: RenderCfg = Field(default_factory=RenderCfg)
+    headline: HeadlineCfg = Field(default_factory=HeadlineCfg)
     gate: GateCfg = Field(default_factory=GateCfg)
     live: LiveCfg = Field(default_factory=LiveCfg)
     platforms: PlatformsCfg = Field(default_factory=PlatformsCfg)
@@ -482,6 +494,25 @@ class AppConfig(_Base):
     ops: OpsCfg = Field(default_factory=OpsCfg)
     analytics: AnalyticsCfg = Field(default_factory=AnalyticsCfg)
     campaigns: list[Campaign] = Field(default_factory=list)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _legacy_headline_keys(cls, data: Any) -> Any:
+        """render.headline_font / emoji_font moved to `headline:`; the old size/char keys (copied from the old
+        example config with the old 52 px / 26 char defaults) are dropped so the new look applies."""
+        if isinstance(data, dict) and isinstance(data.get("render"), dict):
+            render = dict(data["render"])
+            moved = {"headline_font": "font", "emoji_font": "emoji_font"}
+            legacy = [k for k in ("headline_font", "emoji_font", "headline_size", "headline_max_chars",
+                                  "headline_max_lines") if k in render]
+            if legacy:
+                head = dict(data.get("headline") or {})
+                for k in legacy:
+                    v = render.pop(k)
+                    if k in moved and v is not None:
+                        head.setdefault(moved[k], v)
+                data = {**data, "render": render, "headline": head}
+        return data
 
     @model_validator(mode="after")
     def _unique(self) -> "AppConfig":

@@ -103,7 +103,7 @@ def test_heuristic_story_is_valid():
 def test_headline_image_and_rules(tmp_path):
     text = "Marlon got scared seeing Lacy's water bottle fly on the screen 😭🙏"
     assert len(wrap_balanced(text, 26, 3)) == 3
-    img = render_headline(text, tmp_path / "h.png", width=1080, size=52)
+    img = render_headline(text, tmp_path / "h.png", width=1080)
     from PIL import Image
 
     im = Image.open(img.path)
@@ -137,10 +137,10 @@ def test_story_render_dims_and_av_length(tmp_path, video60):
 def test_story_layout_headline_overlaps_foreground():
     cfg = RenderCfg()
     job = StoryRenderJob("x", [StorySegment(0, 5)], "h", "o", src_w=1920, src_h=1080)
-    L = story_render.layout(job, cfg, headline_h=200)
+    L = story_render.layout(job, cfg, block_bottom=200)
     assert (L["fg_w"], L["fg_h"]) == (1080, 608)
     assert L["center_y"] == pytest.approx(0.52 * 1920)
-    assert L["headline_y"] + 200 == pytest.approx(L["fg_top"] + 20, abs=1)  # block bottom 20 px over the video
+    assert L["headline_y"] + 200 == pytest.approx(L["fg_top"] + 12, abs=1)  # block bottom 12 px over the video
 
 
 def test_captions_come_from_final_clip_audio_not_source(tmp_path, beep_video, monkeypatch):

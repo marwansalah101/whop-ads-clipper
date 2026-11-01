@@ -185,6 +185,27 @@ def cmd_reanalyze(args) -> int:
     return 0
 
 
+def cmd_preview_headline(args) -> int:
+    """Headline over a sample frame in the real layout, as a PNG (tune `headline:` in config.yaml)."""
+    from .preview import preview_headline
+
+    cfgm, _db = _init("preview", args.config)
+    out = preview_headline(cfgm.get(), args.text, frame=args.frame, out=args.out)
+    print(f"wrote {out}")
+    return 0
+
+
+def cmd_preview_clip(args) -> int:
+    """Render an existing clip in the current style to data/renders/preview/ (no DB changes)."""
+    from .preview import preview_clip
+    from .worker import Worker
+
+    cfgm, db = _init("preview", args.config)
+    out = preview_clip(Worker(cfgm, db, startup=False), args.clip_id)
+    print(f"wrote {out} and {out.with_suffix('.png')}")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="clipper")
     p.add_argument("-c", "--config", default=str(default_config_path()))
@@ -203,6 +224,14 @@ def main(argv: list[str] | None = None) -> int:
     ar.add_argument("video")
     ar.add_argument("--notes", default="")
     ar.set_defaults(fn=cmd_addref)
+    ph = sub.add_parser("preview-headline", help="headline over a sample frame, as a PNG")
+    ph.add_argument("text")
+    ph.add_argument("--frame", default=None, help="image or video to use as the sample frame")
+    ph.add_argument("--out", default=None, help="default data/renders/preview/headline.png")
+    ph.set_defaults(fn=cmd_preview_headline)
+    pc = sub.add_parser("preview-clip", help="render a clip in the current style to data/renders/preview/")
+    pc.add_argument("clip_id", type=int)
+    pc.set_defaults(fn=cmd_preview_clip)
     ra = sub.add_parser("reanalyze", help="re-run detection + story selection on a campaign's sources")
     ra.add_argument("--campaign", required=True)
     ra.add_argument("--source", type=int, default=None, help="only this source id")

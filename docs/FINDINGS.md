@@ -480,3 +480,26 @@ Diagnosis of the first `rerender` (1 of 4 rebuilt) and of a 3 h VOD giving 5 cli
   service's crash recovery (which would reset in-flight renders/downloads). New candidates are created as `hold`,
   so the worker's own selection never picks them while the CLI is selecting. Clips mid-render are left alone.
 * **Hygiene:** `discarded` counts as a final post state; clips waiting for approval keep their render file.
+
+
+## 14. Round 4: headline look, voice, transitions/music, manual edit (2026-11-05)
+
+**Phase 1 (headline look + voice)**
+* The "chip" look came from one rounded rectangle per line (14x8 px padding, no overlap): every line had four
+  corners and notches at the joins. The block is now one mask: per-line rects padded 24/10 px with 1.12x line
+  height (so neighbours overlap), then a morphological close (rounds concave joins) and open (rounds outer corners)
+  with a radius-20 disc in OpenCV (already installed for scene detection), drawn at 3x and downsampled.
+  OpenCV treats the image border as "on" when eroding, so the mask is padded by the radius first (otherwise the top
+  and bottom edges come out flat).
+* TikTok Sans weight: verified in the sandbox that `set_variation_by_axes` applies (SemiBold ink is 1.84x the
+  default Light instance). The worker now logs the font file, the weight and that ink ratio once per process, and
+  warns if a weight >= 500 doesn't make the text heavier.
+* 66 px is +27 % over the old 52 px (the brief's "~60 %" would be ~83 px); 66 px was chosen and is configurable.
+  A 22-character line is ~720-740 px wide at 66 px.
+* ref2's real headline has a 24-character line, so `max_chars: 22` is the target for line breaks and only lines over
+  ~26 characters fail the "too long" rule.
+* Captions: required text, mentions, the disclosure line and required hashtags are appended by code (they used to be
+  validated and the caption dropped when the LLM forgot them). Hashtags over `max_extra_hashtags` are trimmed.
+* Self-check: one extra LLM call per batch rates every kept story's headline and caption; under 7/10 is regenerated
+  once with the reason, and the rewrite is kept only if it passes every rule. A failed rating call never loses the
+  selection.

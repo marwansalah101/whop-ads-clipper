@@ -1,6 +1,7 @@
 """Batch selection: one LLM call per batch, validated, retried once; provider chain then heuristic fallback."""
 from __future__ import annotations
 
+import json
 import logging
 import re
 import os
@@ -17,7 +18,7 @@ from ..story import (StorySegment, assign_zoom, refine, segments_to_json, story_
                      validate_segments)
 from ..transcribe import Segment, segments_from_json, slice_segments, words_in_range
 from .base import (BatchOutput, CampaignBrief, CandidateInfo, Decision, LLMProvider, OUTPUT_SCHEMA, build_prompt,
-                   categorize, enforce_quota, parse_output, validate_partial)
+                   caption_body, categorize, enforce_quota, parse_output, validate_partial)
 from .heuristic import heuristic_decisions, story_fallback
 
 STORY_ENERGY_HOP = 0.05
@@ -88,13 +89,13 @@ def brief_for(camp: Campaign, remaining: int, cfg: Optional[AppConfig] = None) -
                       list(r.banned_words), max(0, remaining), list(camp.extra_hashtags), people=list(camp.people),
                       brief=camp.brief, caption_format=camp.caption_format)
     if cfg is not None:
-        b.headline_max_chars, b.headline_max_lines = cfg.render.headline_max_chars, cfg.render.headline_max_lines
+        b.headline_max_chars, b.headline_max_lines = cfg.headline.max_chars, cfg.headline.max_lines
     return b
 
 
 def llm_select(provider: LLMProvider, cands: list[CandidateInfo], briefs: dict[str, CampaignBrief],
                winners: Optional[list[dict]] = None, losers: Optional[list[dict]] = None,
-               style_context: Optional[str] = None) -> list[Decision]:
+               style_context: Optional[str] = None, feedback: Optional[str] = None) -> list[Decision]:
     """One call, validated per candidate.
 
     Unparseable output or a failed call: the whole batch is retried once with the error fed back.
@@ -102,7 +103,6 @@ def llm_select(provider: LLMProvider, cands: list[CandidateInfo], briefs: dict[s
     fed back).  Story candidates still invalid after that become a single-segment clip in the same
     style (``story_fallback``); others are dropped.  Every failure is logged with the rules it broke.
     """
-    feedback: Optional[str] = None
     last_err: Optional[Exception] = None
     todo = list(cands)
     final: dict[int, Decision] = {}
@@ -160,6 +160,79 @@ def llm_select(provider: LLMProvider, cands: list[CandidateInfo], briefs: dict[s
         else:
             final[c.id] = Decision(candidate_id=c.id, keep=False)
     return enforce_quota([final[c.id] for c in cands], cands, briefs)
+
+
+VOICE_MIN = 7
+RATING_SCHEMA = {
+    "type": "object", "additionalProperties": False, "required": ["ratings"],
+    "properties": {"ratings": {"type": "array", "items": {
+        "type": "object", "additionalProperties": False,
+        "required": ["candidate_id", "headline", "caption", "why"],
+        "properties": {"candidate_id": {"type": "integer"}, "headline": {"type": "integer"},
+                       "caption": {"type": "integer"}, "why": {"type": "string"}}}}},
+}
+
+
+def rating_prompt(items: list[dict]) -> str:
+    return "\n".join([
+        "You review short-form clip copy before it is posted.",
+        "For each item rate 1-10 how much the HEADLINE and the CAPTION each sound like a real 19-year-old clip page wrote",
+        "them: plain, casual, past tense, who did what, like texting a friend. Stiff, generic, over-written or AI-sounding",
+        "copy scores low (\"becomes a\", \"then comes\", \"a whole situation\", announcer tone). A quote headline only",
+        "scores high if the quote is funny on its own. Give a one-line reason. Answer with JSON only.",
+        json.dumps(items, ensure_ascii=False, indent=1),
+    ])
+
+
+def voice_check(provider: LLMProvider, decisions: list[Decision], cands: list[CandidateInfo],
+                briefs: dict[str, CampaignBrief], style_context: Optional[str] = None) -> list[Decision]:
+    """Self-check: the LLM rates each kept story's headline + caption 1-10 for "sounds like a real clip page";
+    anything under 7 is regenerated once with the reason fed back (kept only if the new copy is valid)."""
+    by_id = {c.id: c for c in cands}
+    kept = [d for d in decisions if d.keep and by_id.get(d.candidate_id) and by_id[d.candidate_id].is_story]
+    if not kept:
+        return decisions
+    items = [{"candidate_id": d.candidate_id, "headline": d.hook,
+              "caption": caption_body(d.caption, briefs[by_id[d.candidate_id].campaign]),
+              "what_was_said": by_id[d.candidate_id].transcript[:500]} for d in kept]
+    try:
+        raw = provider.complete(rating_prompt(items), RATING_SCHEMA)
+        text = raw.strip()
+        data = json.loads(text[text.index("{"):text.rindex("}") + 1])
+        ratings = {int(r["candidate_id"]): r for r in data.get("ratings", [])}
+    except Exception as e:  # the check is a bonus: never lose a valid selection over it
+        log.warning("%s voice check unavailable: %s", provider.name, e)
+        return decisions
+    low = {cid: r for cid, r in ratings.items() if cid in by_id and min(int(r.get("headline", 10)),
+                                                                          int(r.get("caption", 10))) < VOICE_MIN}
+    for d in kept:
+        r = ratings.get(d.candidate_id)
+        if r:
+            log.info("voice check candidate %d: headline %s/10, caption %s/10 (%s)", d.candidate_id, r.get("headline"),
+                     r.get("caption"), str(r.get("why", ""))[:200])
+    if not low:
+        return decisions
+    feedback = "; ".join(
+        f"candidate {cid}: headline {r.get('headline')}/10, caption {r.get('caption')}/10 ({str(r.get('why', ''))[:200]})"
+        for cid, r in low.items()) + ". Rewrite the headline and caption in the VOICE rules (same moment; keep the " \
+        "segments unless they caused it)."
+    redo = [by_id[cid] for cid in low]
+    try:
+        new = {d.candidate_id: d for d in llm_select(provider, redo, briefs, style_context=style_context,
+                                                     feedback=feedback)}
+    except SelectionError as e:
+        log.warning("%s voice regeneration failed: %s", provider.name, e)
+        return decisions
+    out = []
+    for d in decisions:
+        nd = new.get(d.candidate_id)
+        if nd is not None and nd.keep and not nd.deferred and not nd.note.startswith("fallback"):
+            log.info("voice check candidate %d: rewritten %r -> %r", d.candidate_id, d.hook, nd.hook)
+            nd = nd.model_copy(update={"note": "; ".join(x for x in (nd.note, "voice rewrite") if x)})
+            out.append(nd)
+        else:
+            out.append(d)
+    return out
 
 
 def window_segments(transcript_json: Optional[str], start: float, end: float) -> list[Segment]:
@@ -259,6 +332,7 @@ def choose(db: Database, cfg: AppConfig, cands: list[CandidateInfo], briefs: dic
     for provider in providers:
         try:
             decisions = llm_select(provider, cands, briefs, winners, losers, style_context=style_context)
+            decisions = voice_check(provider, decisions, cands, briefs, style_context)
             selector = provider.name
             break
         except SelectionError as e:

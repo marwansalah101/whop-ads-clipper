@@ -59,10 +59,6 @@ render:
   facecam_ratio: 0.4             # live split layout: top share for facecam
   hook_seconds: 3
   # "headline" style (layout auto/headline): blurred fill + full-width video + headline boxes
-  headline_font: null            # default: TikTok Sans SemiBold (install.sh), else Inter SemiBold
-  emoji_font: null               # default: Noto Color Emoji
-  headline_size: 52
-  headline_max_chars: 26         # per line, max 3 balanced lines
   fg_center: 0.52                # foreground centre as a fraction of the height
   bg_blur_sigma: 40
   bg_darken: 0.15
@@ -71,6 +67,18 @@ render:
   reaction_zoom: 1.3             # role=reaction segments (1.25-1.4), centred on a face when one is found
   reveal_zoom: 0.85              # optional final reveal segment
   captions_model: small.en       # captions: words re-transcribes the FINAL clip with this model
+
+headline:                        # the headline block (tune with: python -m clipper preview-headline "text")
+  font_px: 66                    # at 1080 px width
+  weight: 600                    # TikTok Sans is variable: 600 SemiBold, 700 Bold
+  pad_x: 24
+  pad_y: 10                      # per line; lines overlap into one merged block
+  radius: 20                     # outer corners and the joins between lines
+  line_height: 1.12
+  max_chars: 22                  # per line, balanced breaks, 2-3 lines
+  overlap_px: 12                 # block bottom overlaps the video top
+  font: null                     # default: TikTok Sans (install.sh), else Inter SemiBold
+  emoji_font: null               # default: Noto Color Emoji
 
 gate:
   max_silence_ratio: 0.5

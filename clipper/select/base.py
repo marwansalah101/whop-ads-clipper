@@ -11,7 +11,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from ..config import CaptionFormat
 from ..errors import SelectionError
-from ..headline import ALLOWED_EMOJI, headline_problems, normalize_case
+from ..headline import ALLOWED_EMOJI, headline_problems, normalize_case, voice_problems
 from ..story import ROLES, StorySegment, repair_segments, story_range, validate_segments
 
 HOOK_MAX_WORDS = 8
@@ -53,7 +53,7 @@ class CampaignBrief:
     people: list[str] = field(default_factory=list)  # real names allowed in headlines
     brief: str = ""
     caption_format: CaptionFormat = field(default_factory=CaptionFormat)
-    headline_max_chars: int = 26
+    headline_max_chars: int = 22
     headline_max_lines: int = 3
 
 
@@ -149,8 +149,9 @@ Rules (violations make the whole answer invalid):
 - start/end are seconds on the candidate's media timeline and must lie inside its [window_start, window_end].
 - end - start must be within the campaign's [min_s, max_s] (story candidates: the segment total instead). Start on a clean sentence/beat; end right after the payoff.
 - hook: American English, punchy, at most 8 words, no hashtags, no emojis, no ALL-CAPS sentences, no false claims.
-- caption: 1-2 short sentences in American English. Include every campaign required_text string verbatim. No hashtags in the caption
-  (except a disclosure tag when caption_rules ask for one). Follow the campaign's brief and caption_rules.
+- caption: 1 short sentence (at most 2), same voice as the headline but not a copy of it. No hashtags, mentions or
+  disclosure in it: required text, mentions, the disclosure line and required tags are appended for you.
+  Follow the campaign's brief.
 - hashtags: 3-8 tags starting with '#', MUST include every campaign required_tags entry exactly.
 - Never use any campaign banned_words anywhere.
 - Keep every candidate that makes a good, self-contained clip and drop the weak ones; daily volume is handled
@@ -158,6 +159,14 @@ Rules (violations make the whole answer invalid):
 - For dropped candidates set keep=false, start=null, end=null, hook="", caption="", hashtags=[].
 - edit_style is fixed per candidate; write the hook to fit it (wait_for_it: build anticipation; text_theory: a short theory/question shown on screen; punch_in/slowmo_detail: point at the detail).
 - For candidates whose edit_style is not "story": segments=[] and ref_id=""."""
+
+VOICE_RULES = """VOICE (headline and caption): sound like a real clip page run by a 19-year-old, like texting a friend.
+Plain and casual, past tense, who did what. Headline 5-12 words, sentence case (never Title Case).
+Never use: "becomes a", "then comes", "turns into", "a whole situation", "chaos ensues", "hilarious", "epic",
+"you won't believe", "watch as", "the moment when", "listen to", "spot the"; no semicolons, colons or dashes.
+A quote only if it is word for word what was said, at most 6 words, and funny on its own: "quote" + emoji.
+BAD: "Jason's sword becomes a hassle, then comes 'You're poking me' 😭" -> GOOD: "Jason kept poking everyone with his sword 😭"
+BAD: "Confidence left the chat" -> GOOD: "Jason got way too confident in the hot dog suit 💀\""""
 
 STORY_INSTRUCTIONS = """STORY CANDIDATES (edit_style "story"): cut a short story out of a moment window of up to 3 minutes.
 - segments: 2-6 pieces [{start, end, role}] in source order, no overlap, each at least 1.2 s, all inside the window.
@@ -167,14 +176,11 @@ STORY_INSTRUCTIONS = """STORY CANDIDATES (edit_style "story"): cut a short story
   The sum of segment lengths must be inside the candidate's story_length_s. Set start = first segment start and
   end = last segment end.
 - intensity: chat/audio intensity per second from window_start (0 calm .. 9 peak). Transcript lines start with [seconds].
-- hook is the on-screen HEADLINE shown for the whole clip (the 8-word hook limit does not apply):
-  who + what + optional twist, 6-16 words, plain American English, must fit 3 short lines (~26 characters each).
-  Write it in sentence case (only the first word and real names capitalised), never Title Case.
+- hook is the on-screen HEADLINE shown for the whole clip (the 8-word hook limit does not apply).
+""" + "\n".join("  " + ln for ln in VOICE_RULES.splitlines()) + """
   Real names ONLY from the campaign's people list or as spoken in the transcript; otherwise "this streamer", "he", "she".
-  End with 1-2 emojis from: """ + " ".join(ALLOWED_EMOJI) + """ and no other emojis anywhere.
-  At most one ALL-CAPS word. A quote of what was said is allowed: "short quote" + emoji.
-  No vague hooks ("wait for it", "you won't believe", "this is crazy", "nobody expected"), no claims the clip doesn't show.
-  The headline must describe exactly what the chosen segments show.
+  End with 1-2 emojis from: """ + " ".join(ALLOWED_EMOJI) + """ and no other emojis anywhere. At most one ALL-CAPS word.
+  The headline must describe exactly what the chosen segments show; no claims the clip doesn't show.
 - ref_id: id of the style reference you followed, or "" if none was given."""
 
 
@@ -314,6 +320,47 @@ def categorize(problems: list[str]) -> str:
     return " | ".join(f"{k}: {'; '.join(v)}" for k, v in groups.items())
 
 
+def caption_body(caption: str, b: CampaignBrief) -> str:
+    """The LLM's caption without anything we append ourselves (disclosure tag, mentions, required text)."""
+    lines = [ln.strip() for ln in (caption or "").strip().splitlines() if ln.strip()]
+    tag = (b.caption_format.disclosure_tag or "").strip().lower()
+    lines = [ln for ln in lines if not tag or ln.lower() != tag]
+    text = " ".join(lines)
+    if tag and text.lower().endswith(tag):
+        text = text[: -len(tag)].rstrip()
+    for extra in list(b.caption_format.required_mentions) + list(b.required_text):
+        if extra and text.lower().endswith(extra.lower()):
+            text = text[: -len(extra)].rstrip()
+    return " ".join(text.split())
+
+
+def finalize_caption(body: str, b: CampaignBrief) -> str:
+    """Caption text + missing required text/mentions, then the disclosure (own line by default)."""
+    text = body
+    for extra in list(b.required_text) + list(b.caption_format.required_mentions):
+        if extra and extra.lower() not in text.lower():
+            text = f"{text} {extra}".strip()
+    tag = (b.caption_format.disclosure_tag or "").strip()
+    if tag:
+        text = f"{text}\n{tag}" if b.caption_format.disclosure_own_line else f"{text} {tag}"
+    return text
+
+
+def finalize_tags(hashtags: list[str], b: CampaignBrief) -> list[str]:
+    """Required tags first (always present), then the LLM's extras within the campaign's budget."""
+    tags: list[str] = []
+    for t in list(b.required_tags) + list(hashtags):
+        nt = norm_tag(t)
+        if nt and nt.lower() not in {x.lower() for x in tags}:
+            tags.append(nt)
+    limit = b.caption_format.max_extra_hashtags
+    if limit is not None:
+        req = {t.lower() for t in b.required_tags}
+        extra = [t for t in tags if t.lower() not in req][:limit]
+        tags = [t for t in tags if t.lower() in req or t in extra]
+    return tags
+
+
 def caption_problems(caption: str, hashtags: list[str], required_tags: list[str], f: CaptionFormat) -> list[str]:
     """campaign.caption_format rules: mentions, disclosure placement, hashtag budget."""
     probs: list[str] = []
@@ -375,21 +422,13 @@ def check_decision(d: Decision, c: CandidateInfo, b: CampaignBrief) -> tuple[Opt
                                                                      b.headline_max_chars, b.headline_max_lines)]
     elif len(hook.split()) > HOOK_MAX_WORDS:
         problems.append(f"{p} hook has {len(hook.split())} words (max {HOOK_MAX_WORDS})")
-    caption = d.caption.strip()
-    if not caption:
+    body = caption_body(d.caption, b)
+    if not body:
         problems.append(f"{p} empty caption")
-    for rt in b.required_text:
-        if rt.lower() not in caption.lower():
-            problems.append(f"{p} caption missing required text {rt!r}")
-    tags: list[str] = []
-    for t in d.hashtags:
-        nt = norm_tag(t)
-        if nt and nt.lower() not in {x.lower() for x in tags}:
-            tags.append(nt)
-    lower_tags = {t.lower() for t in tags}
-    for rt in b.required_tags:
-        if rt.lower() not in lower_tags:
-            problems.append(f"{p} hashtags missing required tag {rt}")
+    elif c.is_story:
+        problems += [f"{p} caption {x}" for x in voice_problems(body)]
+    caption = finalize_caption(body, b)
+    tags = finalize_tags(d.hashtags, b)
     problems += [f"{p} {x}" for x in caption_problems(caption, tags, b.required_tags, b.caption_format)]
     bad = contains_banned(" ".join([hook, caption, " ".join(tags)]), b.banned_words)
     if bad:

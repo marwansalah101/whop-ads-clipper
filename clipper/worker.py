@@ -301,7 +301,7 @@ class Worker:
             keep_original_audio=camp.rules.keep_original_audio, has_audio=info.has_audio,
             src_w=info.width or 1920, src_h=info.height or 1080, src_fps=info.fps or float(cfg.render.fps),
             captions=[] if camp.captions == "words" else None,
-            font_dirs=(cfg.data_dir / "fonts",),
+            font_dirs=(cfg.data_dir / "fonts",), headline_cfg=cfg.headline,
         )
         transcriber = self.caption_transcriber() if camp.captions == "words" else None
         self.story_render_fn(job, cfg.render, workdir=str(self.tmp_dir()), transcriber=transcriber,

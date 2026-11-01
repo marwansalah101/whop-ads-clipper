@@ -51,8 +51,12 @@ def test_validate_catches_everything():
     with pytest.raises(SelectionError) as e:
         validate_decisions(BatchOutput.model_validate(bad), cands, {"c": brief()})
     msg = str(e.value)
-    for frag in ("hook has 9 words", "outside window", "length", "missing required tag", "required text", "banned word"):
+    for frag in ("hook has 9 words", "outside window", "length", "banned word"):
         assert frag in msg
+    # required tags / required text are appended by code instead of failing the candidate
+    out = BatchOutput.model_validate({"decisions": [{**good(1), "hashtags": ["#other"], "caption": "Big one."}]})
+    d = validate_decisions(out, [cand(1)], {"c": brief()})[0]
+    assert d.hashtags[0] == "#Tag" and d.caption.endswith("@brand")
 
 
 def test_validate_normalises_and_drops_missing():

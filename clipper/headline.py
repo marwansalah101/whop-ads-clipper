@@ -7,10 +7,13 @@ font with a single 109 px strike, so emoji runs are drawn at 109 px and scaled t
 """
 from __future__ import annotations
 
+import logging
 import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
+
+log = logging.getLogger(__name__)
 
 ALLOWED_EMOJI = ("💀", "😭", "🙏", "😂", "🔥", "😳", "❤️‍🩹")
 VAGUE_PATTERNS = (
@@ -18,6 +21,33 @@ VAGUE_PATTERNS = (
     "nobody expected", "this is crazy", "this is insane", "must watch", "no way", "you have to see", "can't believe what",
     "what happens next", "insane moment", "crazy moment", "this changed everything",
 )
+# "AI clip page" phrasing: rejected in headlines and post captions (regenerated once, then the fallback)
+VOICE_BANNED = (
+    "becomes a", "then comes", "turns into", "a whole situation", "chaos ensues", "hilarious", "epic",
+    "you won't believe", "you wont believe", "watch as", "the moment when", "listen to", "spot the",
+)
+VOICE_PUNCT = {";": "semicolon", ":": "colon", "\u2014": "em dash", "\u2013": "dash", " - ": "dash"}
+HEADLINE_WORDS = (5, 12)
+QUOTE_MAX_WORDS = 6
+
+
+def _norm_words(text: str) -> str:
+    return " ".join(re.findall(r"[a-z0-9]+", (text or "").lower().replace("\u2019", "").replace("'", "")))
+
+
+def voice_problems(text: str) -> list[str]:
+    """Plain clip-page voice: no stock AI phrases, no semicolons/colons/dashes."""
+    probs = []
+    low = " " + _norm_words(text) + " "
+    for phrase in VOICE_BANNED:
+        if f" {_norm_words(phrase)} " in low:
+            probs.append(f"stiff phrase '{phrase}' (write it like texting a friend)")
+    for ch, name in VOICE_PUNCT.items():
+        if ch in (text or ""):
+            probs.append(f"no {name}s")
+    return probs
+
+
 COMMON_TITLE_WORDS = {
     "i", "i'm", "i've", "i'll", "i'd", "omg", "god", "tv", "ai", "ok", "okay", "usa", "us", "america", "american", "nba",
     "nfl", "mid", "the", "then", "when", "after", "before", "while", "why", "what", "how", "who", "his", "her", "their",
@@ -65,8 +95,8 @@ def visible_len(text: str) -> int:
     return sum(2 if e else len(t) for t, e in split_runs(text))
 
 
-def wrap_balanced(text: str, max_chars: int = 26, max_lines: int = 3) -> list[str]:
-    """Fewest lines that fit ``max_chars``, then the most even split (minimise the longest line)."""
+def wrap_balanced(text: str, max_chars: int = 26, max_lines: int = 3, min_lines: int = 1) -> list[str]:
+    """Fewest lines (at least ``min_lines``) that fit ``max_chars``, then the most even split."""
     words = text.split()
     if not words:
         return []
@@ -76,7 +106,7 @@ def wrap_balanced(text: str, max_chars: int = 26, max_lines: int = 3) -> list[st
     def line_len(i: int, j: int) -> int:  # words[i:j]
         return sum(lens[i:j]) + (j - i - 1)
 
-    for lines in range(1, max_lines + 1):
+    for lines in range(max(1, min(min_lines, n, max_lines)), max_lines + 1):
         if lines > n:
             break
         best: Optional[tuple[float, list[int]]] = None
@@ -129,21 +159,52 @@ def find_font(explicit: Optional[str], candidates: tuple[str, ...], extra_dirs: 
     return None
 
 
-def load_text_font(path: str, size: int):
+_font_logged: set = set()
+
+
+def _set_weight(font, weight: int) -> bool:
+    """Set the wght axis of a variable font. False for static fonts."""
+    try:
+        axes = font.get_variation_axes()
+    except (OSError, AttributeError):
+        return False
+    if not axes:
+        return False
+    values = []
+    for ax in axes:
+        name = ax.get("name", b"")
+        name = name.decode() if isinstance(name, bytes) else str(name)
+        if name.lower().startswith("weight"):
+            values.append(max(ax.get("minimum", weight), min(ax.get("maximum", weight), weight)))
+        else:
+            values.append(ax.get("default", ax.get("minimum")))
+    font.set_variation_by_axes(values)
+    return True
+
+
+def _ink(font, text: str = "Hamburgefonstiv") -> int:
+    return sum(1 for v in font.getmask(text) if v > 127)
+
+
+def load_text_font(path: str, size: int, weight: int = 600):
+    """Load the headline font at ``weight``. Logs (once per file/weight) which file was used and whether
+    the weight really applied: a variable font's ink coverage must grow vs. its default instance."""
     from PIL import ImageFont
 
     font = ImageFont.truetype(path, size, layout_engine=ImageFont.Layout.RAQM)
-    try:  # variable fonts (TikTok Sans): SemiBold
-        axes = font.get_variation_axes()
-        values = []
-        for ax in axes:
-            name = ax.get("name", b"")
-            name = name.decode() if isinstance(name, bytes) else str(name)
-            values.append(600 if name.lower().startswith("weight") else ax.get("default", ax.get("minimum")))
-        if axes:
-            font.set_variation_by_axes(values)
-    except (OSError, AttributeError):
-        pass  # static font
+    base_ink = _ink(font)
+    variable = _set_weight(font, weight)
+    key = (path, weight)
+    if key not in _font_logged:
+        _font_logged.add(key)
+        family = font.getname()[0] or "?"
+        if variable:
+            ratio = _ink(font) / max(1, base_ink)
+            log.info("headline font %s (%s), weight %d applied (ink x%.2f vs default)", path, family, weight, ratio)
+            if weight >= 500 and ratio < 1.1:
+                log.warning("headline font %s: weight %d did not make the text heavier; check the font file", path, weight)
+        else:
+            log.info("headline font %s (%s), static font (weight fixed by the file)", path, family)
     return font
 
 
@@ -154,74 +215,138 @@ class HeadlineImage:
     width: int
     height: int
     lines: list[str]
+    block_top: int = 0       # y of the white block's top edge inside the PNG
+    block_bottom: int = 0    # y of its bottom edge (story_render overlaps this with the video top)
+    font_path: str = ""
+    font_px: int = 0
 
 
-def render_headline(text: str, out_path: str | Path, width: int = 1080, size: int = 52, max_chars: int = 26,
+def block_mask(widths: list[float], width: int, line_h: int, pad_x: int, pad_y: int, radius: int, top: int,
+               height: int, ss: int = 3):
+    """The merged text background as an 8-bit mask (``width`` x ``height``).
+
+    Each line gets a rect padded by pad_x/pad_y; with pad_y > 0 neighbouring rects overlap, so the union
+    is one shape.  A morphological close (rounds the concave joins where line widths differ) then open
+    (rounds the outer corners), both with a disc of ``radius``, gives TikTok's text-background look.
+    Drawn at ``ss``x and downsampled for anti-aliased edges.
+    """
+    import numpy as np
+    from PIL import Image
+
+    m = np.zeros((height * ss, width * ss), np.uint8)
+    for i, w in enumerate(widths):
+        x0, x1 = (width - w) / 2 - pad_x, (width + w) / 2 + pad_x
+        y0, y1 = top + i * line_h - pad_y, top + (i + 1) * line_h + pad_y
+        m[max(0, int(round(y0 * ss))):int(round(y1 * ss)), max(0, int(round(x0 * ss))):int(round(x1 * ss))] = 255
+    r = radius * ss
+    if r > 0:
+        try:
+            import cv2
+
+            k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * r + 1, 2 * r + 1))
+            pad = r + 2  # OpenCV treats the border as "on" when eroding: keep the shape away from it
+            m = cv2.copyMakeBorder(m, pad, pad, pad, pad, cv2.BORDER_CONSTANT, value=0)
+            m = cv2.morphologyEx(m, cv2.MORPH_CLOSE, k, borderType=cv2.BORDER_CONSTANT, borderValue=0)
+            m = cv2.morphologyEx(m, cv2.MORPH_OPEN, k, borderType=cv2.BORDER_CONSTANT, borderValue=0)
+            m = m[pad:-pad, pad:-pad]
+        except ImportError:  # no OpenCV: square-ish corners via Pillow min/max filters
+            from PIL import ImageFilter
+
+            im = Image.fromarray(m)
+            size = 2 * (r // 2) + 1
+            im = im.filter(ImageFilter.MaxFilter(size)).filter(ImageFilter.MinFilter(size))
+            im = im.filter(ImageFilter.MinFilter(size)).filter(ImageFilter.MaxFilter(size))
+            m = np.array(im)
+    return Image.fromarray(m).resize((width, height), Image.LANCZOS)
+
+
+def render_headline(text: str, out_path: str | Path, width: int = 1080, size: int = 66, max_chars: int = 22,
                     max_lines: int = 3, text_font: Optional[str] = None, emoji_font: Optional[str] = None,
-                    font_dirs: tuple[Path, ...] = (), radius: int = 14, pad_x: int = 14, pad_y: int = 8) -> HeadlineImage:
+                    font_dirs: tuple[Path, ...] = (), radius: int = 20, pad_x: int = 24, pad_y: int = 10,
+                    line_height: float = 1.12, weight: int = 600, min_lines: int = 2,
+                    side_margin: int = 40) -> HeadlineImage:
+    """Black text on one merged white block, centred. Emoji are drawn at cap height."""
     from PIL import Image, ImageDraw, ImageFont
 
     tf_path = find_font(text_font, TEXT_FONT_CANDIDATES, font_dirs)
     if tf_path is None:
         raise RuntimeError("no headline font found (install TikTok Sans or fonts-inter)")
     ef_path = find_font(emoji_font, EMOJI_FONT_CANDIDATES)
-    lines = wrap_balanced(" ".join(text.split()), max_chars, max_lines)
-    font = load_text_font(tf_path, size)
+    lines = wrap_balanced(" ".join(text.split()), max_chars, max_lines, min_lines)
     emoji = ImageFont.truetype(ef_path, EMOJI_STRIKE, layout_engine=ImageFont.Layout.RAQM) if ef_path else None
-    ascent, descent = font.getmetrics()
-    line_h = ascent + descent
-    emoji_h = int(size * 1.05)
 
-    def render_run(run: str, is_emoji: bool) -> Image.Image:
-        if is_emoji and emoji is not None:
+    def layout(px: int):
+        font = load_text_font(tf_path, px, weight)
+        cap_h = font.getbbox("H", anchor="ls")
+        cap_h = cap_h[3] - cap_h[1]
+        emoji_h = max(1, round(cap_h * 1.12))
+
+        def emoji_img(run: str):
             tmp = Image.new("RGBA", (EMOJI_STRIKE * 4 * max(1, len(run)), int(EMOJI_STRIKE * 1.4)), (0, 0, 0, 0))
             ImageDraw.Draw(tmp).text((0, 0), run, font=emoji, embedded_color=True)
             bbox = tmp.getbbox()
             if bbox is None:
-                return Image.new("RGBA", (1, line_h), (0, 0, 0, 0))
+                return None
             tmp = tmp.crop(bbox)
             w = max(1, round(tmp.width * emoji_h / tmp.height))
-            out = Image.new("RGBA", (w + 2, line_h), (0, 0, 0, 0))
-            out.alpha_composite(tmp.resize((w, emoji_h), Image.LANCZOS), (1, max(0, (line_h - emoji_h) // 2 + 1)))
-            return out
-        w = max(1, int(round(font.getlength(run))))
-        out = Image.new("RGBA", (w, line_h), (0, 0, 0, 0))
-        ImageDraw.Draw(out).text((0, 0), run, font=font, fill=(0, 0, 0, 255))
-        return out
+            return tmp.resize((w, emoji_h), Image.LANCZOS)
 
-    rendered = []
-    for line in lines:
-        parts = [render_run(t, e) for t, e in split_runs(line)]
-        lw = sum(p.width for p in parts)
-        img = Image.new("RGBA", (max(1, lw), line_h), (0, 0, 0, 0))
-        x = 0
-        for p in parts:
-            img.alpha_composite(p, (x, 0))
-            x += p.width
-        rendered.append(img)
-    box_h = line_h + 2 * pad_y
-    max_w = width - 40
-    scale = min(1.0, max_w / max((r.width + 2 * pad_x) for r in rendered)) if rendered else 1.0
-    canvas = Image.new("RGBA", (width, max(1, box_h * len(rendered))), (0, 0, 0, 0))
+        rows = []
+        for line in lines:
+            parts, lw = [], 0.0
+            for t, is_e in split_runs(line):
+                if is_e and emoji is not None:
+                    im = emoji_img(t)
+                    if im is not None:
+                        parts.append(("emoji", im, lw))
+                        lw += im.width + round(px * 0.06)
+                        continue
+                parts.append(("text", t, lw))
+                lw += font.getlength(t)
+            rows.append((parts, lw))
+        return font, cap_h, rows
+
+    px = size
+    font, cap_h, rows = layout(px)
+    while px > 24 and max(lw for _, lw in rows) + 2 * pad_x > width - 2 * side_margin:
+        px -= 2  # a long word that can't wrap: shrink rather than overflow the frame
+        font, cap_h, rows = layout(px)
+    line_h = round(px * line_height)
+    margin = pad_y + 4
+    top = margin + pad_y
+    height = top + len(rows) * line_h + pad_y + margin
+    mask = block_mask([lw for _, lw in rows], width, line_h, pad_x, pad_y, radius, top, height)
+    canvas = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+    canvas.paste(Image.new("RGBA", (width, height), (255, 255, 255, 255)), (0, 0), mask)
     draw = ImageDraw.Draw(canvas)
-    for i, r in enumerate(rendered):
-        if scale < 1.0:
-            r = r.resize((max(1, int(r.width * scale)), max(1, int(r.height * scale))), Image.LANCZOS)
-        bw = r.width + 2 * pad_x
-        x0 = (width - bw) // 2
-        y0 = i * box_h
-        draw.rounded_rectangle((x0, y0, x0 + bw, y0 + box_h), radius=radius, fill=(255, 255, 255, 255))
-        canvas.alpha_composite(r, (x0 + pad_x, y0 + pad_y + (line_h - r.height) // 2))
+    for i, (parts, lw) in enumerate(rows):
+        x0 = (width - lw) / 2
+        baseline = top + i * line_h + (line_h + cap_h) / 2  # caps optically centred in the line
+        for kind, item, dx in parts:
+            if kind == "text":
+                draw.text((x0 + dx, baseline), item, font=font, fill=(0, 0, 0, 255), anchor="ls")
+            else:  # emoji sits on the baseline, at cap height
+                canvas.alpha_composite(item, (int(round(x0 + dx)), int(round(baseline - item.height))))
     Path(out_path).parent.mkdir(parents=True, exist_ok=True)
     canvas.save(out_path)
-    return HeadlineImage(str(out_path), canvas.width, canvas.height, lines)
+    return HeadlineImage(str(out_path), width, height, lines, block_top=top - pad_y,
+                         block_bottom=top + len(rows) * line_h + pad_y, font_path=tf_path, font_px=px)
+
+
+def render_headline_cfg(text: str, out_path: str | Path, h, width: int = 1080,
+                        font_dirs: tuple[Path, ...] = ()) -> HeadlineImage:
+    """render_headline with a HeadlineCfg."""
+    return render_headline(text, out_path, width=width, size=h.font_px, max_chars=h.max_chars, max_lines=h.max_lines,
+                           text_font=h.font, emoji_font=h.emoji_font, font_dirs=font_dirs, radius=h.radius,
+                           pad_x=h.pad_x, pad_y=h.pad_y, line_height=h.line_height, weight=h.weight,
+                           min_lines=h.min_lines)
 
 
 # ---------------------------------------------------------------------------------------- rules
 _WORD = re.compile(r"[A-Za-z][A-Za-z0-9'’]*")
 
 
-def headline_problems(text: str, people: list[str], transcript: str = "", max_chars: int = 26,
+def headline_problems(text: str, people: list[str], transcript: str = "", max_chars: int = 22,
                       max_lines: int = 3) -> list[str]:
     """Headline-writing rules from style_refs.yaml. Empty list = OK."""
     probs: list[str] = []
@@ -253,9 +378,14 @@ def headline_problems(text: str, people: list[str], transcript: str = "", max_ch
     body = tail.strip()
     quote = body.startswith(("\"", "“")) and body.rstrip().endswith(("\"", "”"))
     words = _WORD.findall(body)
-    lo = 1 if quote else 6
-    if not lo <= len(words) <= 16:
-        probs.append(f"{len(words)} words (need {'1' if quote else '6'}-16)")
+    if quote:
+        if len(words) > QUOTE_MAX_WORDS:
+            probs.append(f"quote has {len(words)} words (max {QUOTE_MAX_WORDS})")
+        if transcript and _norm_words(body) not in _norm_words(transcript):
+            probs.append("quote is not word for word what was said")
+    elif not HEADLINE_WORDS[0] <= len(words) <= HEADLINE_WORDS[1]:
+        probs.append(f"{len(words)} words (need {HEADLINE_WORDS[0]}-{HEADLINE_WORDS[1]})")
+    probs += voice_problems(body)
     caps = [w for w in words if len(w) >= 2 and w.isupper() and w.lower() not in ("ok", "tv", "ai", "omg", "usa", "nba", "nfl")]
     if len(caps) > 1:
         probs.append(f"max one CAPS word (has {', '.join(caps)})")
@@ -274,7 +404,8 @@ def headline_problems(text: str, people: list[str], transcript: str = "", max_ch
                 if b not in known and b not in COMMON_TITLE_WORDS and b not in tx:
                     probs.append(f"'{base}' looks like a name not in campaign.people or the transcript")
     lines = wrap_balanced(t, max_chars, max_lines)
-    if any(visible_len(ln) > max_chars for ln in lines):
+    hard = int(max_chars * 1.2)  # max_chars is the target for line breaks; only clearly-too-long text fails
+    if any(visible_len(ln) > hard for ln in lines):
         probs.append(f"too long: must fit {max_lines} lines of ~{max_chars} characters")
     return probs
 

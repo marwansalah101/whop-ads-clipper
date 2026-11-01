@@ -587,8 +587,14 @@ Some campaigns require you to submit a post on Whop **within 30 minutes of it go
 2. The selector (codex) gets the timestamped transcript and the intensity, and returns 2–6 segments
    `[{start, end, role}]` (setup → escalation → payoff), a headline and the `ref_id` of the style it followed.
    * Segments must be in source order, not overlap, be at least 1.2 s each, and total 15–25 s (campaign min/max wins).
-   * Headline: who + what + optional twist, 6–16 words, names only from `people`, 1–2 of 💀 😭 🙏 😂 🔥 😳 ❤️‍🩹 at
-     the end, at most one CAPS word, quotes allowed, no vague hooks.
+   * Headline and caption voice: like a real clip page texting a friend. Plain, casual, past tense, who did what;
+     headline 5–12 words, names only from `people`, 1–2 of 💀 😭 🙏 😂 🔥 😳 ❤️‍🩹 at the end, at most one CAPS word.
+     Stock AI phrases ("becomes a", "then comes", "turns into", "a whole situation", "chaos ensues", "hilarious",
+     "epic", "you won't believe", "watch as", "the moment when", "listen to", "spot the"), semicolons, colons and
+     dashes are rejected. Quotes only when word for word, at most 6 words.
+   * Self-check: the LLM then rates each headline and caption 1–10 for "sounds like a real 19-year-old clip page";
+     under 7 is rewritten once (the score and reason are in the worker log).
+   * Required text, mentions, the disclosure line and required hashtags are appended by code, never left to the LLM.
    * Before judging, small LLM slips are repaired: overlaps and order fixed, a total a few seconds off trimmed or
      extended (never more than 2 s past the payoff), Title Case headlines lowercased except real names (`wamerican`
      word list).
@@ -604,8 +610,15 @@ Some campaigns require you to submit a post on Whop **within 30 minutes of it go
 **Render** (ffmpeg, 1080×1920, `-threads 2`, one at a time)
 
 * **Headline style:** blurred, 15 % darker fill; the video full width (16:9 → 1080×608) centred at 52 % height; the
-  headline as white rounded boxes with black TikTok Sans SemiBold text (and colour emoji), its bottom 20 px over the
-  top of the video, shown for the whole clip. Hard cuts with a 2-frame audio crossfade. libx264 CRF 18 medium high
+  headline as **one merged white block** like TikTok's text background (lines overlap, rounded outer corners and
+  joins), black TikTok Sans SemiBold 66 px text with emoji at cap height, its bottom 12 px over the top of the video,
+  shown for the whole clip. The worker log names the font file and confirms the weight applied.
+  Tune it in `headline:` (`font_px`, `pad_x`, `pad_y`, `radius`, …) and check with:
+  ```bash
+  python -m clipper preview-headline "Jason kept poking everyone with his sword 😭" --frame some_video.mp4
+  python -m clipper preview-clip 3      # an existing clip in the current style, DB untouched
+  ```
+  Both write to `data/renders/preview/`. Hard cuts with a 2-frame audio crossfade. libx264 CRF 18 medium high
   profile, AAC 192k, fps ≤ 60.
 * **Captions** (`captions: words`): the finished clip's audio is transcribed again (small.en, word timestamps, VAD)
   and shown as 2–4 word cards. Source-chunk timestamps are never reused, so captions can't drift.

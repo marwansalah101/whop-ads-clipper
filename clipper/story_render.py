@@ -22,14 +22,14 @@ from typing import Callable, Optional
 from . import media
 from .config import RenderCfg
 from .errors import MediaError
-from .headline import render_headline
+from .config import HeadlineCfg
+from .headline import render_headline_cfg
 from .heavy import heavy_job
 from .story import StorySegment, total_length
 from .transcribe import Word
 
 log = logging.getLogger(__name__)
 
-HEADLINE_OVERLAP = 20
 
 
 @dataclass
@@ -45,6 +45,7 @@ class StoryRenderJob:
     src_fps: float = 30.0
     captions: Optional[list[tuple[float, float, str]]] = None   # final-timeline cards
     font_dirs: tuple = ()
+    headline_cfg: HeadlineCfg = field(default_factory=HeadlineCfg)
 
 
 def _even(x: float) -> int:
@@ -65,11 +66,13 @@ def fg_box(src_w: int, src_h: int, cfg: RenderCfg) -> tuple[int, int]:
     return w, h
 
 
-def layout(job: StoryRenderJob, cfg: RenderCfg, headline_h: int) -> dict:
+def layout(job: StoryRenderJob, cfg: RenderCfg, block_bottom: int) -> dict:
+    """``block_bottom``: y of the headline block's bottom edge inside its PNG. The block's bottom overlaps
+    the video's top edge by ``headline.overlap_px``."""
     fw, fh = fg_box(job.src_w, job.src_h, cfg)
     cy = cfg.fg_center * cfg.height
     fg_top = cy - fh / 2
-    hl_y = int(max(40, fg_top + HEADLINE_OVERLAP - headline_h))
+    hl_y = int(max(40, fg_top + job.headline_cfg.overlap_px - block_bottom))
     return {"fg_w": fw, "fg_h": fh, "center_y": cy, "fg_top": fg_top, "headline_y": hl_y}
 
 
@@ -107,12 +110,12 @@ def segment_inputs(job: StoryRenderJob, fade: float) -> list[str]:
     return args
 
 
-def build_command(job: StoryRenderJob, cfg: RenderCfg, headline_png: str, headline_h: int,
+def build_command(job: StoryRenderJob, cfg: RenderCfg, headline_png: str, block_bottom: int,
                   ass_path: Optional[str] = None) -> tuple[list[str], float]:
     fps = output_fps(job.src_fps, cfg)
     fade = 2.0 / fps
     W, H = cfg.width, cfg.height
-    L = layout(job, cfg, headline_h)
+    L = layout(job, cfg, block_bottom)
     total = total_length(job.segments)
     n = len(job.segments)
     pads = _pads(job.segments, fade)
@@ -261,9 +264,8 @@ def render_story(job: StoryRenderJob, cfg: RenderCfg, workdir: Optional[str] = N
     Path(job.out_path).parent.mkdir(parents=True, exist_ok=True)
     tmp_out = str(Path(job.out_path).with_suffix(".part.mp4"))
     with heavy_job("render"), tempfile.TemporaryDirectory(dir=workdir) as td:
-        hl = render_headline(job.headline, Path(td) / "headline.png", width=cfg.width, size=cfg.headline_size,
-                             max_chars=cfg.headline_max_chars, max_lines=cfg.headline_max_lines,
-                             text_font=cfg.headline_font, emoji_font=cfg.emoji_font, font_dirs=job.font_dirs)
+        hl = render_headline_cfg(job.headline, Path(td) / "headline.png", job.headline_cfg, width=cfg.width,
+                                 font_dirs=job.font_dirs)
         ass_path = None
         if job.captions is not None:
             cards = job.captions
@@ -276,7 +278,7 @@ def render_story(job: StoryRenderJob, cfg: RenderCfg, workdir: Optional[str] = N
             if cards:
                 ass_path = str(Path(td) / "captions.ass")
                 Path(ass_path).write_text(captions_ass(cards, cfg), encoding="utf-8")
-        cmd, total = build_command(job, cfg, hl.path, hl.height, ass_path)
+        cmd, total = build_command(job, cfg, hl.path, hl.block_bottom, ass_path)
         cmd = cmd[:-1] + ["-progress", "pipe:1", "-nostats", cmd[-1]]
         log.info("rendering story %s: %d segment(s), %.1fs", Path(job.out_path).name, len(job.segments), total)
         try:

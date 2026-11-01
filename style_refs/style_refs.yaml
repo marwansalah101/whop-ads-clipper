@@ -65,9 +65,14 @@ refs:
     why_it_works: visible stakes (counter) + escalating reaction, no text needed
 
 headline_rules:
-  - who + what happened + optional twist, 6-16 words
+  - sound like a real clip page, like texting a friend - plain, casual, past tense, who did what
+  - 5-12 words, sentence case (never Title Case)
   - use real names from campaign.people; never invent names
   - 1-2 emojis at the end from 💀 😭 🙏 😂 🔥 😳 ❤️‍🩹
   - at most ONE word in CAPS for emphasis
-  - quote format allowed when one line said in the clip is the hook
+  - quote format only if word for word what was said, at most 6 words, and funny on its own
+  - never "becomes a", "then comes", "turns into", "a whole situation", "chaos ensues", "hilarious", "epic",
+    "you won't believe", "watch as", "the moment when", "listen to", "spot the"; no semicolons, colons or dashes
   - no vague hooks ("Confidence left the chat"), no false claims
+  - 'BAD "Jason''s sword becomes a hassle, then comes ''You''re poking me'' 😭" -> GOOD "Jason kept poking everyone with his sword 😭"'
+  - 'BAD "Confidence left the chat" -> GOOD "Jason got way too confident in the hot dog suit 💀"'

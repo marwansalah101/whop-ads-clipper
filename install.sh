@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
-# clipper installer for Ubuntu 24.04 LTS (ARM64 / Oracle Ampere A1; amd64 also works).
+# clipper installer for Ubuntu 24.04 LTS (target: AWS EC2 t4g.small, ARM64, 2 GiB RAM; amd64 also works).
 # Uses the system Python 3.12 and ffmpeg 6.1 from the Ubuntu archive (no PPAs).
 # Idempotent: safe to re-run after `git pull`.
 #
 #   ./install.sh                 # system deps, venv, codex, cloudflared, whisper model, systemd units
 #   ./install.sh --no-codex      # skip the codex CLI
+#   ./install.sh --swap-gb=4     # swap file size (created only if total swap < 3.5 GiB; 0 = skip)
 #   ./install.sh --enable        # also enable + start clipper.target (after config/tokens are ready)
 set -euo pipefail
 
@@ -13,11 +14,13 @@ RUN_USER="${SUDO_USER:-$(id -un)}"
 RUN_HOME="$(getent passwd "$RUN_USER" | cut -d: -f6)"
 WITH_CODEX=1
 ENABLE=0
+SWAP_GB=4
 for arg in "$@"; do
   case "$arg" in
     --no-codex) WITH_CODEX=0 ;;
     --enable) ENABLE=1 ;;
-    -h|--help) sed -n '2,9p' "$0"; exit 0 ;;
+    --swap-gb=*) SWAP_GB="${arg#--swap-gb=}" ;;
+    -h|--help) sed -n '2,11p' "$0"; exit 0 ;;
     *) echo "unknown option: $arg" >&2; exit 2 ;;
   esac
 done
@@ -35,6 +38,22 @@ case "$ARCH" in
 esac
 . /etc/os-release
 [ "${VERSION_ID:-}" = "24.04" ] || warn "tested on Ubuntu 24.04, this is ${PRETTY_NAME:-unknown}"
+
+log "Memory: swap + swappiness (2 GiB hosts need a swap safety margin)"
+MEM_MB=$(awk '/MemTotal/ {print int($2/1024)}' /proc/meminfo)
+SWAP_MB=$(awk '/SwapTotal/ {print int($2/1024)}' /proc/meminfo)
+echo "RAM ${MEM_MB} MB, swap ${SWAP_MB} MB"
+if [ "$SWAP_GB" -gt 0 ] && [ "$SWAP_MB" -lt 3584 ] && [ ! -f /swapfile ]; then
+  $SUDO fallocate -l "${SWAP_GB}G" /swapfile || $SUDO dd if=/dev/zero of=/swapfile bs=1M count=$((SWAP_GB * 1024))
+  $SUDO chmod 600 /swapfile
+  $SUDO mkswap /swapfile
+  $SUDO swapon /swapfile
+  grep -q '^/swapfile ' /etc/fstab || echo '/swapfile none swap sw 0 0' | $SUDO tee -a /etc/fstab >/dev/null
+  echo "created ${SWAP_GB} GiB /swapfile"
+fi
+printf 'vm.swappiness=10\nvm.vfs_cache_pressure=100\n' | $SUDO tee /etc/sysctl.d/99-clipper.conf >/dev/null
+$SUDO sysctl -q --system || true
+[ "$MEM_MB" -lt 1800 ] && warn "less than 2 GiB RAM: renders and whisper will swap heavily"
 
 log "System packages"
 $SUDO apt-get update -y
@@ -116,6 +135,7 @@ Installed. Next steps (see README.md):
   1. edit $DIR/config.yaml and $DIR/.env
   2. credentials:  .venv/bin/python -m clipper.auth telegram   (+ youtube on your laptop, instagram, codex login)
   3. verify:       .venv/bin/python -m clipper check            (runs a real codex exec smoke test)
-  4. start:        sudo systemctl enable --now clipper.target
-  5. logs:         journalctl -u 'clipper-*' -f      (also $DIR/data/logs/)
+  4. memory check: .venv/bin/python -m clipper bench            (peak RSS per stage, warns > 1.4 GB)
+  5. start:        sudo systemctl enable --now clipper.target
+  6. logs:         journalctl -u 'clipper-*' -f      (also $DIR/data/logs/)
 EOF

@@ -33,6 +33,9 @@ def _init(service: str, config: str):
     setup_logging(service, cfg.data_dir / "logs", max_mb=cfg.ops.log_max_mb, backups=cfg.ops.log_backups)
     db = Database(cfg.data_dir / "clipper.db")
     db.sync_campaigns(cfg.campaigns)
+    from .heavy import configure
+
+    configure(cfg.data_dir)
     return cfgm, db
 
 
@@ -89,35 +92,14 @@ def cmd_check_config(args) -> int:
 
 
 def cmd_bench(args) -> int:
-    """Measure transcription and render speed on this machine with synthetic media."""
-    import subprocess
-    import tempfile
+    """Time each heavy stage and print its peak RSS; exit 1 if any stage exceeds the worker limit."""
+    from .bench import run_bench
 
-    from .render import RenderJob, render
-    from .transcribe import WhisperTranscriber, transcribe_media
-
-    cfgm, _db = _init("bench", args.config)
-    cfg = cfgm.get()
-    with tempfile.TemporaryDirectory() as td:
-        src = Path(td) / "bench.mp4"
-        subprocess.run(["ffmpeg", "-nostdin", "-loglevel", "error", "-y", "-f", "lavfi", "-i",
-                        "testsrc2=size=1920x1080:rate=30:duration=60", "-f", "lavfi", "-i",
-                        "sine=frequency=300:duration=60", "-c:v", "libx264", "-preset", "ultrafast",
-                        "-c:a", "aac", "-shortest", str(src)], check=True)
-        t0 = time.time()
-        render(RenderJob(str(src), 0, 45, str(Path(td) / "out.mp4"), layout="blur_fit", hook="Benchmark hook"), cfg.render)
-        t_render = time.time() - t0
-        print(f"render 45s blur_fit 1080x1920: {t_render:.1f}s wall ({45 / t_render:.2f}x realtime)")
-        if not args.skip_whisper:
-            tr = WhisperTranscriber(cfg.transcribe, download_root=str(cfg.data_dir / "models"))
-            t0 = time.time()
-            transcribe_media(tr, src)
-            t_load = time.time() - t0
-            t0 = time.time()
-            transcribe_media(tr, src)
-            t_tr = time.time() - t0
-            print(f"whisper {cfg.transcribe.model}: first call (incl. load) {t_load:.1f}s, 60s audio {t_tr:.1f}s ({60 / t_tr:.1f}x realtime)")
-    return 0
+    _init("bench", args.config)
+    res = run_bench(args.config, seconds=args.seconds, skip_whisper=args.skip_whisper, limit_mb=args.limit_mb,
+                    engine=args.engine)
+    failed = [s for s, r in res["stages"].items() if not r.get("ok")]
+    return 1 if res["over_limit"] or failed else 0
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -130,8 +112,11 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("bot", help="Telegram bot, digest, alerts, ops checks").set_defaults(fn=cmd_bot)
     sub.add_parser("check", help="validate config and all tokens").set_defaults(fn=cmd_check)
     sub.add_parser("check-config", help="validate config.yaml only").set_defaults(fn=cmd_check_config)
-    b = sub.add_parser("bench", help="measure render + whisper speed")
+    b = sub.add_parser("bench", help="time each heavy stage and report peak RSS")
     b.add_argument("--skip-whisper", action="store_true")
+    b.add_argument("--seconds", type=int, default=60, help="synthetic source length")
+    b.add_argument("--limit-mb", type=float, default=1400.0, help="warn above this peak RSS (worker MemoryMax)")
+    b.add_argument("--engine", default="faster_whisper", choices=["faster_whisper", "fake"], help=argparse.SUPPRESS)
     b.set_defaults(fn=cmd_bench)
     args = p.parse_args(argv)
     return int(args.fn(args) or 0)

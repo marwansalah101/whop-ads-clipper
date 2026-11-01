@@ -22,6 +22,8 @@ transcribe:
   model: base.en
   compute_type: int8
   threads: 2
+  isolation: subprocess          # model loaded in a fresh process per job, freed on exit (2 GiB hosts)
+  chunk_s: 600                   # long sources transcribed in 10-min chunks to bound audio RAM
 
 llm:
   # Tried in order each batch; heuristic is always the last resort.
@@ -42,7 +44,7 @@ llm:
     max_tokens: 16000
 
 render:
-  threads: 2
+  threads: 2                     # ffmpeg decode/filter/encode threads; one render at a time
   preset: veryfast
   crf: 21
   font: "DejaVu Sans"
@@ -63,7 +65,8 @@ live:
   poll_interval_s: 60
   segment_s: 10
   buffer_minutes: 15
-  buffer_max_mb: 2500            # hard cap per streamer buffer
+  buffer_max_mb: 2500            # hard cap per streamer buffer (disk)
+  ringbuffer_mb: 8               # streamlink RAM buffer per streamer (capture service MemoryMax=300M)
   quality: "720p60,720p,best"
   pre_s: 40
   post_s: 20

@@ -125,7 +125,9 @@ class SegmentRecorder:
         self.started_at: Optional[float] = None
 
     def commands(self) -> tuple[list[str], list[str]]:
-        sl = ["streamlink", "--stdout", "--loglevel", "warning", *self.cfg.streamlink_args,
+        sl = ["streamlink", "--stdout", "--loglevel", "warning",
+              "--ringbuffer-size", f"{self.cfg.ringbuffer_mb}M", "--stream-segment-threads", "1",
+              *self.cfg.streamlink_args,
               f"https://www.twitch.tv/{self.login}", self.cfg.quality]
         ff = ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-fflags", "+genpts", "-i", "pipe:0",
               "-map", "0:v:0?", "-map", "0:a:0?", "-c", "copy", "-f", "segment", "-segment_time", str(self.cfg.segment_s),

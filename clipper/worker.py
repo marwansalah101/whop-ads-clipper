@@ -24,7 +24,9 @@ from .detect.variants import generate_variants
 from .gate import gate_clip
 from .render import RenderJob, render
 from .select.runner import ProviderFactory, make_providers, run_selection
-from .transcribe import (Transcriber, WhisperTranscriber, segments_from_json, segments_to_json, slice_segments,
+from .heavy import configure as configure_heavy_lock
+from .heavy import heavy_job
+from .transcribe import (Transcriber, make_transcriber, segments_from_json, segments_to_json, slice_segments,
                          transcribe_media, words_in_range)
 
 log = logging.getLogger(__name__)
@@ -43,7 +45,8 @@ class Worker:
         self.cfgm = cfgm
         self.db = db
         cfg = cfgm.get()
-        self.transcriber = transcriber or WhisperTranscriber(cfg.transcribe, download_root=str(cfg.data_dir / "models"))
+        configure_heavy_lock(cfg.data_dir)
+        self.transcriber = transcriber or make_transcriber(cfg.transcribe, download_root=str(cfg.data_dir / "models"))
         self.provider_factory = provider_factory
         self.downloader = downloader or default_downloader()
         self.render_fn = render_fn
@@ -191,7 +194,8 @@ class Worker:
             self.db.update("candidates", row["id"], status="error", error="media missing")
             return True
         try:
-            segs = transcribe_media(self.transcriber, row["media_path"], workdir=str(self.tmp_dir()))
+            segs = transcribe_media(self.transcriber, row["media_path"], workdir=str(self.tmp_dir()),
+                                    chunk_s=self.cfg.transcribe.chunk_s)
         except Exception as e:
             self.db.update("candidates", row["id"], status="error", error=str(e)[:500])
             self.db.log_error("transcribe", f"candidate {row['id']}: {e}")
@@ -241,8 +245,10 @@ class Worker:
             ap = self.analysis_path(src["id"])
             ap.parent.mkdir(parents=True, exist_ok=True)
             log.info("analyzing source %d (%s)", src["id"], path)
-            segs = transcribe_media(self.transcriber, path, workdir=str(self.tmp_dir())) if media.has_audio(path) else []
-            cuts = self.scene_fn(path)
+            with heavy_job("analyze"):
+                segs = (transcribe_media(self.transcriber, path, workdir=str(self.tmp_dir()), chunk_s=self.cfg.transcribe.chunk_s)
+                        if media.has_audio(path) else [])
+                cuts = self.scene_fn(path)
             ap.write_text(json.dumps({"cuts": cuts, "transcript": json.loads(segments_to_json(segs))}))
             self.db.update("sources", src["id"], status="analyzed", transcript_path=str(ap), error=None)
         except Exception as e:

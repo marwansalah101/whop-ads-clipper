@@ -333,9 +333,182 @@ def render_headline(text: str, out_path: str | Path, width: int = 1080, size: in
                          block_bottom=top + len(rows) * line_h + pad_y, font_path=tf_path, font_px=px)
 
 
+def _emoji_font(path: Optional[str]):
+    from PIL import ImageFont
+
+    p = find_font(path, EMOJI_FONT_CANDIDATES)
+    return ImageFont.truetype(p, EMOJI_STRIKE, layout_engine=ImageFont.Layout.RAQM) if p else None
+
+
+def _emoji_image(emoji_font, run: str, height: int):
+    """Colour emoji run scaled to ``height`` px (Noto has a single 109 px bitmap strike)."""
+    from PIL import Image, ImageDraw
+
+    tmp = Image.new("RGBA", (EMOJI_STRIKE * 4 * max(1, len(run)), int(EMOJI_STRIKE * 1.4)), (0, 0, 0, 0))
+    ImageDraw.Draw(tmp).text((0, 0), run, font=emoji_font, embedded_color=True)
+    bbox = tmp.getbbox()
+    if bbox is None:
+        return None
+    tmp = tmp.crop(bbox)
+    w = max(1, round(tmp.width * height / tmp.height))
+    return tmp.resize((w, height), Image.LANCZOS)
+
+
+def _tokens(text: str) -> list[str]:
+    """Words for line breaking; trailing emoji stay glued to the word before them (never alone on a line)."""
+    out: list[str] = []
+    for w in text.split():
+        if out and all(e for _, e in split_runs(w)):
+            out[-1] = f"{out[-1]} {w}"
+        else:
+            out.append(w)
+    return out
+
+
+def wrap_by_width(text: str, measure, max_width: float, max_lines: int = 3, min_first: float = 0.4) -> list[str]:
+    """Fewest lines that fit ``max_width`` px, then the most balanced (shortest longest line), never a first
+    line under ``min_first`` x the longest.  More than ``max_lines`` lines only when nothing else fits."""
+    words = _tokens(" ".join(text.split()))
+    if not words:
+        return []
+    n = len(words)
+    widths: dict[tuple[int, int], float] = {}
+
+    def w(i: int, j: int) -> float:
+        if (i, j) not in widths:
+            widths[(i, j)] = measure(" ".join(words[i:j]))
+        return widths[(i, j)]
+
+    for lines in range(1, n + 1):
+        best = None
+
+        def search(start: int, remaining: int, breaks: list[int]) -> None:
+            nonlocal best
+            if remaining == 1:
+                if w(start, n) > max_width:
+                    return
+                parts = breaks + [n]
+                prev, ls = 0, []
+                for b in parts:
+                    ls.append(w(prev, b))
+                    prev = b
+                longest = max(ls)
+                ok = ls[0] >= min_first * longest or lines == 1
+                key = (not ok, longest, longest - min(ls))
+                if best is None or key < best[0]:
+                    best = (key, parts)
+                return
+            for end in range(start + 1, n - remaining + 2):
+                if w(start, end) > max_width:
+                    break
+                search(end, remaining - 1, breaks + [end])
+
+        search(0, lines, [])
+        if best is not None and (not best[0][0] or lines >= max_lines):
+            out, prev = [], 0
+            for b in best[1]:
+                out.append(" ".join(words[prev:b]))
+                prev = b
+            return out
+        if best is not None and best[0][0]:
+            continue  # this line count only works with a stubby first line: try one more line
+    return [" ".join(words)]
+
+
+def _plain_metrics(h, font_dirs: tuple[Path, ...] = ()):
+    tf_path = find_font(h.font, TEXT_FONT_CANDIDATES, font_dirs)
+    if tf_path is None:
+        raise RuntimeError("no headline font found (install TikTok Sans or fonts-inter)")
+    font = load_text_font(tf_path, h.font_px, h.weight)
+    cap = font.getbbox("H", anchor="ls")
+    cap_h = cap[3] - cap[1]
+    emoji_h = max(1, round(cap_h * 1.12))
+    return tf_path, font, cap_h, emoji_h
+
+
+def plain_measure(h, font_dirs: tuple[Path, ...] = ()):
+    """measure(text) -> px width at the plain style's size (emoji counted at cap height)."""
+    _p, font, _cap, emoji_h = _plain_metrics(h, font_dirs)
+    gap = round(h.font_px * 0.06)
+
+    def measure(text: str) -> float:
+        total = 0.0
+        for t, is_e in split_runs(text):
+            total += (emoji_h * 1.15 * max(1, len(EMOJI_RE.findall(t))) + gap) if is_e else font.getlength(t)
+        return total
+
+    return measure
+
+
+def headline_fit(h, width: int = 1080, font_dirs: tuple[Path, ...] = ()):
+    """fit(text) -> lines needed on screen, for the plain style (None for box or when no font is installed)."""
+    h = h.effective() if hasattr(h, "effective") else h
+    if h.style != "plain":
+        return None
+    try:
+        measure = plain_measure(h, font_dirs)
+    except RuntimeError:
+        return None
+    max_w = width - 2 * h.side_margin
+    return lambda text: len(wrap_by_width(text, measure, max_w, h.max_lines))
+
+
+def plain_line_count(text: str, h, width: int = 1080, font_dirs: tuple[Path, ...] = ()) -> int:
+    h = h.effective() if hasattr(h, "effective") else h
+    return len(wrap_by_width(text, plain_measure(h, font_dirs), width - 2 * h.side_margin, h.max_lines))
+
+
+def render_plain(text: str, out_path: str | Path, h, width: int = 1080,
+                 font_dirs: tuple[Path, ...] = ()) -> HeadlineImage:
+    """White text, no box/stroke/shadow, left-aligned at ``side_margin`` (centred if one short line).
+
+    ``block_bottom`` is the bottom of the last line's glyphs (descenders included), so the renderer can
+    put it exactly ``gap_px`` above the video.
+    """
+    from PIL import Image, ImageDraw
+
+    tf_path, font, cap_h, emoji_h = _plain_metrics(h, font_dirs)
+    emoji = _emoji_font(h.emoji_font)
+    measure = plain_measure(h, font_dirs)
+    max_w = width - 2 * h.side_margin
+    lines = wrap_by_width(text, measure, max_w, h.max_lines)
+    if len(lines) > h.max_lines:
+        log.warning("headline needs %d lines at %d px (max %d): %r", len(lines), h.font_px, h.max_lines, text)
+    line_h = round(h.font_px * h.line_height)
+    ascent, descent = font.getmetrics()
+    top = 8
+    height = top + (len(lines) - 1) * line_h + ascent + descent + 8
+    canvas = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(canvas)
+    widths = [measure(ln) for ln in lines]
+    centred = len(lines) == 1 and widths[0] <= h.center_frac * width
+    gap = round(h.font_px * 0.06)
+    bottom = 0
+    for i, line in enumerate(lines):
+        x = (width - widths[i]) / 2 if centred else h.side_margin
+        baseline = top + ascent + i * line_h
+        for t, is_e in split_runs(line):
+            if is_e and emoji is not None:
+                im = _emoji_image(emoji, t, emoji_h)
+                if im is not None:
+                    canvas.alpha_composite(im, (int(round(x)), int(round(baseline - im.height))))
+                    x += im.width + gap
+                    continue
+            draw.text((x, baseline), t, font=font, fill=(255, 255, 255, 255), anchor="ls")
+            x += font.getlength(t)
+        bottom = baseline + descent
+    Path(out_path).parent.mkdir(parents=True, exist_ok=True)
+    canvas.save(out_path)
+    return HeadlineImage(str(out_path), width, height, lines, block_top=top, block_bottom=int(round(bottom)),
+                         font_path=tf_path, font_px=h.font_px)
+
+
 def render_headline_cfg(text: str, out_path: str | Path, h, width: int = 1080,
                         font_dirs: tuple[Path, ...] = ()) -> HeadlineImage:
-    """render_headline with a HeadlineCfg."""
+    """Render with a HeadlineCfg: plain (default) or box."""
+    h = h.effective() if hasattr(h, "effective") else h
+    if h.style == "plain":
+        return render_plain(text, out_path, h, width, font_dirs)
     return render_headline(text, out_path, width=width, size=h.font_px, max_chars=h.max_chars, max_lines=h.max_lines,
                            text_font=h.font, emoji_font=h.emoji_font, font_dirs=font_dirs, radius=h.radius,
                            pad_x=h.pad_x, pad_y=h.pad_y, line_height=h.line_height, weight=h.weight,
@@ -347,8 +520,10 @@ _WORD = re.compile(r"[A-Za-z][A-Za-z0-9'’]*")
 
 
 def headline_problems(text: str, people: list[str], transcript: str = "", max_chars: int = 22,
-                      max_lines: int = 3) -> list[str]:
-    """Headline-writing rules from style_refs.yaml. Empty list = OK."""
+                      max_lines: int = 3, fit=None) -> list[str]:
+    """Headline-writing rules from style_refs.yaml. Empty list = OK.
+
+    ``fit(text) -> lines needed`` (plain style, pixel widths) replaces the character-count fit check."""
     probs: list[str] = []
     t = " ".join((text or "").split())
     if not t:
@@ -396,17 +571,25 @@ def headline_problems(text: str, people: list[str], transcript: str = "", max_ch
     if not quote:
         known = {p.lower() for name in people for p in name.replace("'s", "").split()}
         tx = (transcript or "").lower()
-        for tok in re.findall(r"[A-Za-z][A-Za-z0-9'’]*", body):
+        lower_words, proper_words = english_words()
+        for i, tok in enumerate(re.findall(r"[A-Za-z][A-Za-z0-9'’]*", body)):
             base = re.sub(r"['’]s$", "", tok)
             # Title-case or mixed-case tokens (incl. the first word, where names usually sit) must be grounded
             if base[:1].isupper() and not base.isupper():
                 b = base.lower()
+                if i == 0 and b in lower_words and base not in proper_words:
+                    continue  # an ordinary word that starts the sentence ("Would you say...")
                 if b not in known and b not in COMMON_TITLE_WORDS and b not in tx:
                     probs.append(f"'{base}' looks like a name not in campaign.people or the transcript")
-    lines = wrap_balanced(t, max_chars, max_lines)
-    hard = int(max_chars * 1.2)  # max_chars is the target for line breaks; only clearly-too-long text fails
-    if any(visible_len(ln) > hard for ln in lines):
-        probs.append(f"too long: must fit {max_lines} lines of ~{max_chars} characters")
+    if fit is not None:
+        needed = fit(t)
+        if needed > max_lines:
+            probs.append(f"too long: needs {needed} lines on screen (max {max_lines}); write it shorter")
+    else:
+        lines = wrap_balanced(t, max_chars, max_lines)
+        hard = int(max_chars * 1.2)  # max_chars is the target for line breaks; only clearly-too-long text fails
+        if any(visible_len(ln) > hard for ln in lines):
+            probs.append(f"too long: must fit {max_lines} lines of ~{max_chars} characters")
     return probs
 
 

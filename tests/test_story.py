@@ -136,7 +136,9 @@ def test_story_render_dims_and_av_length(tmp_path, video60):
 
 def test_story_layout_headline_overlaps_foreground():
     cfg = RenderCfg()
-    job = StoryRenderJob("x", [StorySegment(0, 5)], "h", "o", src_w=1920, src_h=1080)
+    from clipper.config import HeadlineCfg
+
+    job = StoryRenderJob("x", [StorySegment(0, 5)], "h", "o", src_w=1920, src_h=1080, headline_cfg=HeadlineCfg(style="box"))
     L = story_render.layout(job, cfg, block_bottom=200)
     assert (L["fg_w"], L["fg_h"]) == (1080, 608)
     assert L["center_y"] == pytest.approx(0.52 * 1920)
@@ -253,7 +255,7 @@ def test_worker_story_end_to_end(tmp_cfg, db, video60):
     assert json.loads(cands[0]["signals_json"])["intensity"]
     clip = db.one("SELECT * FROM clips WHERE status = 'rendered'")
     assert clip is not None, [dict(c) for c in db.all("SELECT id, status, reject_reason FROM clips")]
-    assert clip["render_style"] == "headline" and len(segments_from_json(clip["segments_json"])) >= 2
+    assert clip["render_style"] == "headline/plain" and len(segments_from_json(clip["segments_json"])) >= 2
     info = media.probe(clip["render_path"])
     assert (info.width, info.height) == (1080, 1920)
 

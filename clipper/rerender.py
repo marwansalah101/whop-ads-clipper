@@ -21,7 +21,7 @@ from . import media
 from .config import AppConfig
 from .db import Database, dumps, loads
 from .select.base import CandidateInfo
-from .approval import discard_posts, purge_queue
+from .approval import discard_posts, old_style, purge_queue
 from .select.heuristic import story_fallback
 from .select.runner import ProviderFactory, _ref_id, brief_for, choose, make_providers, story_clip_fields
 from .story import intensity_string, moment_window
@@ -33,7 +33,7 @@ POSTED = ("publishing", "pending_public", "published", "handoff_sent")
 REBUILDABLE = ("selected", "approved", "rendered", "failed", "rejected")
 
 
-def eligible_clips(db: Database, campaign_id: int, include_restyled: bool = False) -> list[dict]:
+def eligible_clips(db: Database, campaign_id: int, include_restyled: bool = False, cfg=None, camp=None) -> list[dict]:
     rows = db.all(
         f"SELECT * FROM clips c WHERE campaign_id = ? AND status IN ({','.join('?' * len(REBUILDABLE))}) "
         f"AND files_deleted_at IS NULL "
@@ -48,7 +48,8 @@ def eligible_clips(db: Database, campaign_id: int, include_restyled: bool = Fals
             continue  # never rendered: a gate rejection, not an old-style render
         if r.get("owner_state") == "rejected" or (r.get("reject_reason") or "").startswith("discarded"):
             continue  # you rejected it, or reanalyze replaced it
-        if not include_restyled and r.get("render_style") == "headline" and r.get("segments_json"):
+        current = r.get("render_style") == "headline" if cfg is None else not old_style(r, camp, cfg)
+        if not include_restyled and current and r.get("segments_json"):
             continue
         if not Path(r["media_path"]).is_file():
             log.info("clip %d: media %s is gone; skipped", r["id"], r["media_path"])
@@ -97,7 +98,7 @@ def rerender_campaign(db: Database, cfg: AppConfig, campaign: str, provider_fact
         raise SystemExit(f"campaign {campaign!r} uses layout {camp.layout!r}; set layout: auto or headline first")
     cid = db.campaign_id(camp.name)
     purged = purge_queue(db, cfg, camp) if not dry_run else {"old_style": 0, "to_approval": 0}
-    clips = eligible_clips(db, cid, include_restyled)[: limit or None]
+    clips = eligible_clips(db, cid, include_restyled, cfg, camp)[: limit or None]
     stats = {"eligible": len(clips), "rebuilt": 0, "kept_old": 0, "skipped_posted": int(db.scalar(
         f"SELECT COUNT(DISTINCT clip_id) FROM posts p JOIN clips c ON c.id = p.clip_id WHERE c.campaign_id = ? "
         f"AND p.status IN ({','.join('?' * len(POSTED))})", (cid, *POSTED)) or 0), "selector": None, "dry_run": dry_run,

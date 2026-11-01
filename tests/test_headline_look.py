@@ -20,7 +20,7 @@ def _alpha(path):
 def test_ref2_headline_is_one_connected_block_without_gaps(tmp_path):
     import cv2
 
-    img = render_headline_cfg(REF2, tmp_path / "h.png", HeadlineCfg())
+    img = render_headline_cfg(REF2, tmp_path / "h.png", HeadlineCfg(style="box"))
     a = _alpha(img.path) > 127
     n, labels = cv2.connectedComponents(a.astype(np.uint8))
     assert n == 2  # background + exactly one block
@@ -42,9 +42,9 @@ def test_ref2_headline_is_one_connected_block_without_gaps(tmp_path):
 
 def test_block_is_centered_and_config_tunes_it(tmp_path):
     big = render_headline_cfg("Jason kept poking everyone with his sword 😭", tmp_path / "a.png",
-                              HeadlineCfg(font_px=80, pad_x=30))
+                              HeadlineCfg(style="box", font_px=80, pad_x=30))
     small = render_headline_cfg("Jason kept poking everyone with his sword 😭", tmp_path / "b.png",
-                                HeadlineCfg(font_px=50))
+                                HeadlineCfg(style="box", font_px=50))
     a = _alpha(big.path) > 127
     cols = np.flatnonzero(a.any(axis=0))
     assert abs((cols[0] + cols[-1]) / 2 - 540) <= 2
@@ -118,7 +118,8 @@ def test_voice_check_rewrites_low_scores_once():
 
 def test_legacy_render_headline_keys_are_migrated():
     cfg = AppConfig.model_validate({"render": {"headline_font": "/f.ttf", "headline_size": 52, "headline_max_chars": 26}})
-    assert cfg.headline.font == "/f.ttf" and cfg.headline.font_px == 66 and cfg.headline.max_chars == 22
+    assert cfg.headline.font == "/f.ttf" and cfg.headline.font_px is None  # style defaults apply
+    assert cfg.headline.effective().font_px == 54 and cfg.headline.model_copy(update={"style": "box"}).effective().font_px == 66
 
 
 def test_preview_headline_png(tmp_path):

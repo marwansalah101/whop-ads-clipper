@@ -589,6 +589,7 @@ Some campaigns require you to submit a post on Whop **within 30 minutes of it go
    * Segments must be in source order, not overlap, be at least 1.2 s each, and total 15–25 s (campaign min/max wins).
    * Headline and caption voice: like a real clip page texting a friend. Plain, casual, past tense, who did what;
      headline 5–12 words, names only from `people`, 1–2 of 💀 😭 🙏 😂 🔥 😳 ❤️‍🩹 at the end, at most one CAPS word.
+     Casual internet tone is fine: a missing apostrophe ("didnt"), ONE CAPS word, a question to the viewer.
      Stock AI phrases ("becomes a", "then comes", "turns into", "a whole situation", "chaos ensues", "hilarious",
      "epic", "you won't believe", "watch as", "the moment when", "listen to", "spot the"), semicolons, colons and
      dashes are rejected. Quotes only when word for word, at most 6 words.
@@ -609,16 +610,26 @@ Some campaigns require you to submit a post on Whop **within 30 minutes of it go
 
 **Render** (ffmpeg, 1080×1920, `-threads 2`, one at a time)
 
-* **Headline style:** blurred, 15 % darker fill; the video full width (16:9 → 1080×608) centred at 52 % height; the
-  headline as **one merged white block** like TikTok's text background (lines overlap, rounded outer corners and
-  joins), black TikTok Sans SemiBold 66 px text with emoji at cap height, its bottom 12 px over the top of the video,
-  shown for the whole clip. The worker log names the font file and confirms the weight applied.
-  Tune it in `headline:` (`font_px`, `pad_x`, `pad_y`, `radius`, …) and check with:
+* **Headline style** (`headline.style`):
+  * **plain** (default): solid black 9:16 canvas (`background: blur` gives a 45 % darkened blur instead), the video
+    full width (16:9 → 1080×608) at 52 % height, white TikTok Sans SemiBold 54 px text with no box, stroke or shadow,
+    left-aligned 40 px from the edge, its bottom 24 px above the video, 1–3 lines at 1.15× line height, emoji at cap
+    height. A single line narrower than 60 % of the width is centred. Lines break by pixel width: fewest lines,
+    then balanced, never a first line under 40 % of the longest, emoji never alone on a line. A headline that needs
+    more than 3 lines is sent back to be written shorter; the font never shrinks.
+  * **box**: one merged white block like TikTok's text background (rounded outer corners and joins), black 66 px
+    text, its bottom 12 px over the video, on the blurred fill.
+  * The worker log names the font file and confirms the weight applied. Tune it in `headline:` and check with:
   ```bash
   python -m clipper preview-headline "Jason kept poking everyone with his sword 😭" --frame some_video.mp4
-  python -m clipper preview-clip 3      # an existing clip in the current style, DB untouched
+  python -m clipper preview-clip 3                       # an existing clip in the current style, DB untouched
+  python -m clipper preview-clip 3 --new-headline        # also rewrite headline + caption (printed, not saved)
+  python -m clipper preview-clip 3 --new-headline --save # write them; the worker re-renders and asks for approval
   ```
-  Both write to `data/renders/preview/`. Hard cuts with a 2-frame audio crossfade. libx264 CRF 18 medium high
+  Previews go to `data/renders/preview/`. `--save` never touches a clip that has been posted.
+* **Ending:** the last segment ends at most 1.5 s after the last speech or audible reaction (laugh, scream), and
+  trailing frames with no movement (the subject has left, empty frame) are cut, keeping 0.3 s after the last
+  movement. If that makes the story too short the setup starts earlier instead. Every trim is logged. Hard cuts with a 2-frame audio crossfade. libx264 CRF 18 medium high
   profile, AAC 192k, fps ≤ 60.
 * **Captions** (`captions: words`): the finished clip's audio is transcribed again (small.en, word timestamps, VAD)
   and shown as 2–4 word cards. Source-chunk timestamps are never reused, so captions can't drift.

@@ -503,3 +503,19 @@ Diagnosis of the first `rerender` (1 of 4 rebuilt) and of a 3 h VOD giving 5 cli
 * Self-check: one extra LLM call per batch rates every kept story's headline and caption; under 7/10 is regenerated
   once with the reason, and the rewrite is kept only if it passes every rule. A failed rating call never loses the
   selection.
+
+**Phase 1 follow-up: plain style (new default)**
+* Plain text breaks by pixel width, not characters: at 54 px TikTok Sans a 1000 px line (1080 - 2 x 40) holds ~40
+  characters, so "Lacy lost it when Speed showed up as Luffy 😭" (~1080 px) is 2 lines; the box style's 22-character
+  breaking would have made it 3.
+* Style defaults resolve through `HeadlineCfg.effective()` (plain 54 px / 1.15 / black, box 66 px / 1.12 / blur), so
+  `style: box` alone restores the box look including its blurred fill.
+* `background: black` uses ffmpeg `pad` around the scaled video instead of split + blur + overlay: cheaper renders.
+  White plain text has no stroke, so `plain` + `blur` darkens the fill 45 % instead of 15 %.
+* Bug fixed: "Would you say that's fair?" was rejected because the first word was read as an invented name. A
+  capitalised first word that is an ordinary English word (wamerican) is no longer checked as a name.
+* `render_style` now records the headline style (`headline/plain`, `headline/box`); legacy `headline` renders are
+  box-era, so `rerender` / the queue purge treat them as old style once plain is the default.
+* Ending trim: last activity = later of the last word end and the last loud audio frame. A motion probe (grey
+  160 px, 10 fps, only the last <= 1.5 s) finds the last movement; on IRL walking footage the crowd keeps moving,
+  so there the speech/audio rule does the work. Silent facial reactions longer than 1.5 s can be cut short.

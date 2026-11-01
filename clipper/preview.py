@@ -51,14 +51,18 @@ def _sample_frame(frame: Optional[str], td: Path):
 def compose(cfg: AppConfig, text: str, frame_img, out: Path, td: Path) -> Path:
     from PIL import Image, ImageEnhance, ImageFilter
 
+    h = cfg.headline.effective()
     W, H = cfg.render.width, cfg.render.height
     sw, sh = frame_img.size
-    # background: fill, blur, darken
-    scale = max(W / sw, H / sh)
-    bg = frame_img.resize((int(sw * scale) + 1, int(sh * scale) + 1), Image.BILINEAR)
-    left, top = (bg.width - W) // 2, (bg.height - H) // 2
-    bg = bg.crop((left, top, left + W, top + H)).filter(ImageFilter.GaussianBlur(cfg.render.bg_blur_sigma / 2))
-    bg = ImageEnhance.Brightness(bg).enhance(1.0 - cfg.render.bg_darken).convert("RGBA")
+    if h.background == "black":
+        bg = Image.new("RGBA", (W, H), (0, 0, 0, 255))
+    else:  # fill, blur, darken (plain text gets the darker fill it needs)
+        scale = max(W / sw, H / sh)
+        bg = frame_img.resize((int(sw * scale) + 1, int(sh * scale) + 1), Image.BILINEAR)
+        left, top = (bg.width - W) // 2, (bg.height - H) // 2
+        bg = bg.crop((left, top, left + W, top + H)).filter(ImageFilter.GaussianBlur(cfg.render.bg_blur_sigma / 2))
+        darken = h.blur_darken if h.style == "plain" else cfg.render.bg_darken
+        bg = ImageEnhance.Brightness(bg).enhance(1.0 - darken).convert("RGBA")
     fw, fh = fg_box(sw, sh, cfg.render)
     fg = frame_img.resize((fw, fh), Image.LANCZOS).convert("RGBA")
     cy = cfg.render.fg_center * H
@@ -66,11 +70,15 @@ def compose(cfg: AppConfig, text: str, frame_img, out: Path, td: Path) -> Path:
     bg.alpha_composite(fg, ((W - fw) // 2, fg_top))
     hl = render_headline_cfg(text, td / "headline.png", cfg.headline, width=W, font_dirs=(Path(cfg.data_dir) / "fonts",))
     hl_img = Image.open(hl.path)
-    y = int(max(40, fg_top + cfg.headline.overlap_px - hl.block_bottom))
+    if h.style == "plain":
+        y = int(max(20, fg_top - h.gap_px - hl.block_bottom))
+    else:
+        y = int(max(40, fg_top + h.overlap_px - hl.block_bottom))
     bg.alpha_composite(hl_img, (0, y))
     out.parent.mkdir(parents=True, exist_ok=True)
     bg.convert("RGB").save(out)
-    log.info("preview %s: %d line(s) %s, font %s at %d px", out, len(hl.lines), hl.lines, hl.font_path, hl.font_px)
+    log.info("preview %s: %s style, %d line(s) %s, font %s at %d px", out, h.style, len(hl.lines), hl.lines,
+             hl.font_path, hl.font_px)
     return out
 
 
@@ -80,13 +88,46 @@ def preview_headline(cfg: AppConfig, text: str, frame: Optional[str] = None, out
         return compose(cfg, text, _sample_frame(frame, Path(td)), target, Path(td))
 
 
-def preview_clip(worker, clip_id: int) -> Path:
-    """Render clip ``clip_id`` in the current style to data/renders/preview/ (DB untouched)."""
+def load_clip(worker, clip_id: int):
     db, cfg = worker.db, worker.cfg
     row = db.one("SELECT * FROM clips WHERE id = ?", (clip_id,))
     if row is None:
         raise SystemExit(f"no clip {clip_id}")
     clip = dict(row)
+    name = db.campaign_name(clip["campaign_id"])
+    camp = cfg.campaign(name) if name else None
+    if camp is None:
+        raise SystemExit(f"clip {clip_id}: campaign {name!r} is not in config.yaml")
+    return clip, camp
+
+
+def new_copy(worker, clip_id: int) -> dict:
+    """Regenerate headline + caption for a clip (current voice rules + self-check). No DB writes."""
+    from .approval import regenerate_copy
+
+    clip, camp = load_clip(worker, clip_id)
+    cand = worker.db.one("SELECT streamer FROM candidates WHERE id = ?", (clip["candidate_id"],))
+    try:
+        providers = worker.provider_factory(worker.cfg) or []
+    except Exception as e:
+        log.warning("no LLM providers: %s", e)
+        providers = []
+    providers = list(providers) if isinstance(providers, (list, tuple)) else [providers]
+    res = regenerate_copy(clip, camp, worker.cfg, providers, cand["streamer"] if cand else None)
+    res["old_headline"], res["old_caption"] = clip["hook"], clip["caption"]
+    return res
+
+
+def preview_clip(worker, clip_id: int, headline: Optional[str] = None) -> Path:
+    """Render clip ``clip_id`` in the current style to data/renders/preview/ (DB untouched).
+    ``headline`` overrides the stored one for this preview only."""
+    db, cfg = worker.db, worker.cfg
+    row = db.one("SELECT * FROM clips WHERE id = ?", (clip_id,))
+    if row is None:
+        raise SystemExit(f"no clip {clip_id}")
+    clip = dict(row)
+    if headline:
+        clip["hook"] = headline
     name = db.campaign_name(clip["campaign_id"])
     camp = cfg.campaign(name) if name else None
     if camp is None:

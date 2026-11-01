@@ -97,7 +97,7 @@ def story_headline(c: CandidateInfo, b: CampaignBrief, spoken: str) -> str:
     """No-LLM headline: a short exclamatory quote from the clip, else a safe descriptive line."""
     q = quote_headline(spoken, "😭")
     if q and not contains_banned(q, b.banned_words) and not headline_problems(q, b.people, spoken, b.headline_max_chars,
-                                                                                b.headline_max_lines):
+                                                                                b.headline_max_lines, fit=b.headline_fit):
         return q
     if c.source_mode == "live_twitch":
         return "Here is how this moment played out on stream 😳"

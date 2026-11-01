@@ -216,7 +216,7 @@ class Worker:
         needs_ok = clip.get("owner_state") == "rerender" or approval.approval_required(self.db, camp, clip["campaign_id"])
         with self.db.tx():
             self.db.update("clips", clip["id"], status="rendered", render_path=str(out), rendered_at=time.time(),
-                           render_style=layout)
+                           render_style=approval.render_style(self.cfg, camp))
             if not needs_ok:
                 approval.queue_posts(self.db, self.cfg, clip["id"], camp)
         log.info("funnel %s", funnel_line(self.db, clip["source_key"]))

@@ -5,7 +5,7 @@ import json
 import re
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
-from typing import Optional
+from typing import Callable, Optional
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
@@ -55,6 +55,7 @@ class CampaignBrief:
     caption_format: CaptionFormat = field(default_factory=CaptionFormat)
     headline_max_chars: int = 22
     headline_max_lines: int = 3
+    headline_fit: Optional[Callable] = None   # plain style: text -> lines needed at the real font size
 
 
 class SegmentOut(BaseModel):
@@ -161,10 +162,15 @@ Rules (violations make the whole answer invalid):
 - For candidates whose edit_style is not "story": segments=[] and ref_id=""."""
 
 VOICE_RULES = """VOICE (headline and caption): sound like a real clip page run by a 19-year-old, like texting a friend.
-Plain and casual, past tense, who did what. Headline 5-12 words, sentence case (never Title Case).
+Plain and casual, usually past tense, who did what. Headline 5-12 words, sentence case (never Title Case).
+Casual internet tone is good: a missing apostrophe ("didnt") is fine, ONE word in CAPS for emphasis is fine, and a
+short question to the viewer is fine ("Would you say that's fair? 😂").
 Never use: "becomes a", "then comes", "turns into", "a whole situation", "chaos ensues", "hilarious", "epic",
 "you won't believe", "watch as", "the moment when", "listen to", "spot the"; no semicolons, colons or dashes.
 A quote only if it is word for word what was said, at most 6 words, and funny on its own: "quote" + emoji.
+GOOD: "She definitely didnt expect her friend to say THAT 😂"
+GOOD: "Would you say that's fair? 😂"
+GOOD: "This is exactly why the WHOLE internet loves her 😂🙏"
 BAD: "Jason's sword becomes a hassle, then comes 'You're poking me' 😭" -> GOOD: "Jason kept poking everyone with his sword 😭"
 BAD: "Confidence left the chat" -> GOOD: "Jason got way too confident in the hot dog suit 💀\""""
 
@@ -419,7 +425,8 @@ def check_decision(d: Decision, c: CandidateInfo, b: CampaignBrief) -> tuple[Opt
     elif c.is_story:
         people = list(b.people) + ([c.streamer] if c.streamer else [])
         problems += [f"{p} headline {x}" for x in headline_problems(hook, people, _plain(c.transcript),
-                                                                     b.headline_max_chars, b.headline_max_lines)]
+                                                                     b.headline_max_chars, b.headline_max_lines,
+                                                                     fit=b.headline_fit)]
     elif len(hook.split()) > HOOK_MAX_WORDS:
         problems.append(f"{p} hook has {len(hook.split())} words (max {HOOK_MAX_WORDS})")
     body = caption_body(d.caption, b)

@@ -67,12 +67,17 @@ def fg_box(src_w: int, src_h: int, cfg: RenderCfg) -> tuple[int, int]:
 
 
 def layout(job: StoryRenderJob, cfg: RenderCfg, block_bottom: int) -> dict:
-    """``block_bottom``: y of the headline block's bottom edge inside its PNG. The block's bottom overlaps
-    the video's top edge by ``headline.overlap_px``."""
+    """``block_bottom``: y of the headline's bottom edge inside its PNG.
+
+    plain: the text ends ``gap_px`` above the video; box: the block overlaps the video top by ``overlap_px``."""
+    h = job.headline_cfg.effective()
     fw, fh = fg_box(job.src_w, job.src_h, cfg)
     cy = cfg.fg_center * cfg.height
     fg_top = cy - fh / 2
-    hl_y = int(max(40, fg_top + job.headline_cfg.overlap_px - block_bottom))
+    if h.style == "plain":
+        hl_y = int(max(20, fg_top - h.gap_px - block_bottom))
+    else:
+        hl_y = int(max(40, fg_top + h.overlap_px - block_bottom))
     return {"fg_w": fw, "fg_h": fh, "center_y": cy, "fg_top": fg_top, "headline_y": hl_y}
 
 
@@ -120,15 +125,21 @@ def build_command(job: StoryRenderJob, cfg: RenderCfg, headline_png: str, block_
     n = len(job.segments)
     pads = _pads(job.segments, fade)
     bw, bh = _even(W / 4), _even(H / 4)
-    darken = 1.0 - cfg.bg_darken
+    h = job.headline_cfg.effective()
+    black = h.background == "black"
+    # white plain text has no stroke: over a blurred fill it needs a much darker background
+    darken = 1.0 - (h.blur_darken if h.style == "plain" else cfg.bg_darken)
     chains: list[str] = []
     for i, (s, (pl, _pr)) in enumerate(zip(job.segments, pads)):
-        chains.append(f"[{i}:v]trim=start={pl:.4f}:duration={s.length:.4f},setpts=PTS-STARTPTS,fps={fps},"
-                      f"setsar=1,split=2[b{i}][f{i}]")
-        chains.append(f"[b{i}]scale={bw}:{bh}:force_original_aspect_ratio=increase:flags=bilinear,crop={bw}:{bh},"
-                      f"gblur=sigma={cfg.bg_blur_sigma / 4:.1f},"
-                      f"colorchannelmixer=rr={darken:.3f}:gg={darken:.3f}:bb={darken:.3f},"
-                      f"scale={W}:{H}:flags=bicubic[bg{i}]")
+        head = (f"[{i}:v]trim=start={pl:.4f}:duration={s.length:.4f},setpts=PTS-STARTPTS,fps={fps},setsar=1")
+        if black:
+            chains.append(f"{head}[f{i}]")
+        else:
+            chains.append(f"{head},split=2[b{i}][f{i}]")
+            chains.append(f"[b{i}]scale={bw}:{bh}:force_original_aspect_ratio=increase:flags=bilinear,crop={bw}:{bh},"
+                          f"gblur=sigma={cfg.bg_blur_sigma / 4:.1f},"
+                          f"colorchannelmixer=rr={darken:.3f}:gg={darken:.3f}:bb={darken:.3f},"
+                          f"scale={W}:{H}:flags=bicubic[bg{i}]")
         if s.zoom > 1.001:
             z = s.zoom
             fg = (f"crop=w=iw/{z:.3f}:h=ih/{z:.3f}:x='min(max({s.cx:.3f}*iw-ow/2,0),iw-ow)':"
@@ -137,8 +148,12 @@ def build_command(job: StoryRenderJob, cfg: RenderCfg, headline_png: str, block_
             fg = f"scale={_even(L['fg_w'] * s.zoom)}:{_even(L['fg_h'] * s.zoom)}:flags=lanczos"
         else:
             fg = f"scale={L['fg_w']}:{L['fg_h']}:flags=lanczos"
-        chains.append(f"[f{i}]{fg}[fg{i}]")
-        chains.append(f"[bg{i}][fg{i}]overlay=x=(W-w)/2:y={L['center_y']:.1f}-h/2,setsar=1[v{i}]")
+        if black:  # solid black 9:16 canvas: pad instead of blur + overlay (cheaper)
+            chains.append(f"[f{i}]{fg},pad={W}:{H}:x='(ow-iw)/2':y='{L['center_y']:.1f}-ih/2':color=black,"
+                          f"setsar=1[v{i}]")
+        else:
+            chains.append(f"[f{i}]{fg}[fg{i}]")
+            chains.append(f"[bg{i}][fg{i}]overlay=x=(W-w)/2:y={L['center_y']:.1f}-h/2,setsar=1[v{i}]")
     chains.append("".join(f"[v{i}]" for i in range(n)) + f"concat=n={n}:v=1:a=0[vc]")
     chains.append(f"[vc][{n}:v]overlay=0:{L['headline_y']}:shortest=1[vh]")
     tail = "[vh]"

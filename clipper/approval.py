@@ -70,13 +70,23 @@ def is_posted(db: Database, clip_id: int) -> bool:
     return bool(db.scalar(f"SELECT 1 FROM posts WHERE clip_id = ? AND status IN ({marks}) LIMIT 1", (clip_id, *POSTED)))
 
 
-def old_style(clip: dict, camp: Campaign) -> bool:
-    """Rendered with a layout other than the campaign's current one. Renders from before render_style
-    was recorded are all pre-headline, so they count as old only when the campaign now uses headline."""
-    current = camp.effective_layout()
+def render_style(cfg: AppConfig, camp: Campaign) -> str:
+    """What a render made now looks like: the layout, plus the headline style for headline layouts."""
+    layout = camp.effective_layout()
+    return f"headline/{cfg.headline.effective().style}" if layout == "headline" else layout
+
+
+def old_style(clip: dict, camp: Campaign, cfg: Optional[AppConfig] = None) -> bool:
+    """Rendered differently from what the campaign makes now (other layout, or other headline style).
+    Renders from before render_style was recorded are all pre-headline; plain "headline" renders are box."""
+    current = render_style(cfg, camp) if cfg is not None else camp.effective_layout()
     style = clip.get("render_style")
     if style is None:
-        return current == "headline"
+        return current.startswith("headline")
+    if style == "headline":
+        style = "headline/box"
+    if cfg is None and current == "headline":
+        return not style.startswith("headline")
     return style != current
 
 
@@ -97,7 +107,7 @@ def purge_queue(db: Database, cfg: AppConfig, camp: Campaign) -> dict:
         clip = dict(r)
         if is_posted(db, clip["id"]):
             continue
-        if old_style(clip, camp):
+        if old_style(clip, camp, cfg):
             discard_posts(db, clip["id"], f"old layout {clip.get('render_style') or 'pre-headline'}")
             stats["old_style"] += 1
             log.info("clip %d: %s layout, removed from the ready queue", clip["id"], clip.get("render_style") or "pre-headline")
@@ -209,7 +219,7 @@ def new_headline(clip: dict, camp: Campaign, cfg: AppConfig, providers: list[LLM
                  streamer: Optional[str] = None) -> tuple[str, str]:
     """(headline, source). LLM chain with one retry each; heuristic fallback."""
     from .select.heuristic import story_headline
-    from .select.runner import brief_for
+    from .select.runner import _fit_for, brief_for
     from .select.base import CandidateInfo
 
     spoken = clip.get("transcript_text") or ""
@@ -217,7 +227,8 @@ def new_headline(clip: dict, camp: Campaign, cfg: AppConfig, providers: list[LLM
 
     def problems(h: str) -> list[str]:
         h = " ".join(h.split())
-        probs = headline_problems(h, people, spoken, cfg.headline.max_chars, cfg.headline.max_lines)
+        hc = cfg.headline.effective()
+        probs = headline_problems(h, people, spoken, hc.max_chars, hc.max_lines, fit=_fit_for(cfg))
         if h.lower() == " ".join(clip["hook"].split()).lower():
             probs.append("same as the current headline")
         bad = contains_banned(h, camp.rules.banned_words)
@@ -251,3 +262,137 @@ def new_headline(clip: dict, camp: Campaign, cfg: AppConfig, providers: list[LLM
             "Here is the moment everyone is talking about 😳"
         h = alt if alt.lower() != clip["hook"].lower() else "This is exactly how the whole thing went down 😭"
     return h, "heuristic"
+
+
+# ------------------------------------------------------------------------------ new headline + caption
+COPY_SCHEMA = {"type": "object", "additionalProperties": False, "required": ["headline", "caption", "hashtags"],
+               "properties": {"headline": {"type": "string"}, "caption": {"type": "string"},
+                              "hashtags": {"type": "array", "items": {"type": "string"}}}}
+
+
+def copy_prompt(clip: dict, camp: Campaign, feedback: Optional[str] = None) -> str:
+    from .select.base import VOICE_RULES, ALLOWED_EMOJI, caption_rules_text
+
+    parts = [
+        "Rewrite the on-screen HEADLINE and the post CAPTION for this short clip (the cut stays as it is).",
+        VOICE_RULES,
+        f"Headline: end with 1-2 emojis from {' '.join(ALLOWED_EMOJI)}. Names only from: "
+        f"{', '.join(camp.people) or '(none: use roles like this streamer)'}.",
+        "Caption: one short sentence in the same voice, not a copy of the headline; no hashtags or mentions (they are "
+        "appended for you). hashtags: up to 3 extra relevant tags.",
+        f"Current headline (replace it): {clip['hook']}",
+        f"Current caption: {clip['caption']}",
+    ]
+    if camp.brief:
+        parts.append(f"Campaign brief: {camp.brief[:1200]}")
+    rules = caption_rules_text(camp.caption_format)
+    if camp.rules.banned_words:
+        rules.append(f"never use: {', '.join(camp.rules.banned_words)}")
+    if rules:
+        parts.append("Campaign rules: " + "; ".join(rules))
+    parts += [f"What is said in the clip: {(clip.get('transcript_text') or '')[:2500]}",
+              'Answer with JSON only: {"headline": "...", "caption": "...", "hashtags": ["#..."]}']
+    if feedback:
+        parts.append(f"Your previous answer was rejected: {feedback}")
+    return "\n".join(parts)
+
+
+def regenerate_copy(clip: dict, camp: Campaign, cfg: AppConfig, providers: list[LLMProvider],
+                    streamer: Optional[str] = None) -> dict:
+    """New headline + caption for an existing clip with the current voice rules and self-check (no DB writes).
+
+    Returns {headline, caption, hashtags, source, rating, problems}."""
+    from .select.base import CandidateInfo, Decision, SegmentOut, check_decision
+    from .select.heuristic import make_caption, make_hashtags, story_headline
+    from .select.runner import RATING_SCHEMA, VOICE_MIN, brief_for, rating_prompt
+
+    segs = segments_from_json(clip.get("segments_json")) or []
+    seg_out = [SegmentOut(start=s.start, end=s.end, role=s.role) for s in segs] or \
+        [SegmentOut(start=clip["start"], end=clip["end"], role="payoff")]
+    spoken = clip.get("transcript_text") or ""
+    cand = CandidateInfo(id=clip["id"], campaign=camp.name, source_mode=camp.source_mode, edit_style="story",
+                         win_start=clip["start"], win_end=clip["end"], peak_t=None, score=0.0, transcript=spoken,
+                         streamer=streamer)
+    brief = brief_for(camp, 1, cfg)
+
+    def validated(hook: str, caption: str, tags: list[str]):
+        d = Decision(candidate_id=clip["id"], keep=True, start=seg_out[0].start, end=seg_out[-1].end, hook=hook,
+                     caption=caption, hashtags=tags, segments=seg_out, note="fallback: copy regeneration")
+        nd, probs = check_decision(d, cand, brief)
+        if nd is not None and nd.hook.lower() == " ".join(clip["hook"].split()).lower():
+            probs = probs + ["same headline as before"]
+        return nd, probs
+
+    def rate(provider, nd) -> Optional[dict]:
+        from .select.base import caption_body
+
+        items = [{"candidate_id": clip["id"], "headline": nd.hook, "caption": caption_body(nd.caption, brief),
+                  "what_was_said": spoken[:500]}]
+        try:
+            raw = provider.complete(rating_prompt(items), RATING_SCHEMA)
+            data = json.loads(raw[raw.index("{"):raw.rindex("}") + 1])
+            return next((r for r in data.get("ratings", []) if int(r.get("candidate_id", -1)) == clip["id"]), None)
+        except Exception as e:
+            log.info("%s rating unavailable: %s", provider.name, e)
+            return None
+
+    last_problems: list[str] = []
+    for p in providers:
+        feedback, best = None, None
+        for _attempt in range(3):  # first try, one fix for broken rules, one rewrite for a low self-check score
+            try:
+                raw = p.complete(copy_prompt(clip, camp, feedback), COPY_SCHEMA)
+                data = json.loads(raw[raw.index("{"):raw.rindex("}") + 1])
+                nd, probs = validated(str(data.get("headline", "")), str(data.get("caption", "")),
+                                      list(data.get("hashtags") or []))
+            except (ValueError, KeyError, SelectionError) as e:
+                feedback = f"invalid answer: {e}"
+                continue
+            except Exception as e:
+                log.warning("%s copy regeneration failed: %s", p.name, e)
+                break
+            if probs:
+                last_problems = probs
+                feedback = "; ".join(probs)
+                continue
+            r = rate(p, nd)
+            score = min(int(r.get("headline", 10)), int(r.get("caption", 10))) if r else None
+            if best is None or (score is not None and (best[1] is None or score > best[1])):
+                best = (nd, score, r)
+            if score is None or score >= VOICE_MIN:
+                break
+            feedback = f"self-check rated it {score}/10 ({str(r.get('why', ''))[:200]}); rewrite in the VOICE rules"
+        if best is not None:
+            nd, score, r = best
+            return {"headline": nd.hook, "caption": nd.caption, "hashtags": nd.hashtags, "source": p.name,
+                    "rating": r, "problems": []}
+    hook = story_headline(cand, brief, spoken)
+    nd, probs = validated(hook, make_caption(cand, brief), make_hashtags(brief))
+    return {"headline": nd.hook if nd else hook, "caption": nd.caption if nd else clip["caption"],
+            "hashtags": nd.hashtags if nd else loads(clip["hashtags_json"], []), "source": "heuristic",
+            "rating": None, "problems": probs or last_problems}
+
+
+def save_copy(db: Database, clip_id: int, copy: dict) -> str:
+    """Write a regenerated headline/caption to an unposted clip and send it back for render + approval."""
+    from .db import dumps
+
+    clip = _pending(db, clip_id)
+    if clip is None:
+        return "unknown clip"
+    if is_posted(db, clip_id):
+        return f"clip #{clip_id} is already posted: not changed"
+    fields = {"hook": copy["headline"], "caption": copy["caption"], "hashtags_json": dumps(copy["hashtags"]),
+              "selector": f"{clip['selector']}+copy/{copy['source']}"}
+    if clip["status"] == "rendering":
+        return f"clip #{clip_id} is rendering right now: try again in a few minutes"
+    if clip["status"] in ("rendered", "approved", "failed"):
+        discard_posts(db, clip_id, "headline rewritten")
+        fields.update(status="approved", owner_state="rerender", render_attempts=0, reject_reason=None)
+        what = "saved; the worker re-renders it and asks for approval"
+    elif clip["status"] == "selected":
+        what = "saved (not rendered yet)"
+    else:
+        return f"clip #{clip_id} is {clip['status']}: not changed"
+    db.update("clips", clip_id, **fields)
+    return f"clip #{clip_id}: {what}"

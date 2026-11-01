@@ -196,13 +196,36 @@ def cmd_preview_headline(args) -> int:
 
 
 def cmd_preview_clip(args) -> int:
-    """Render an existing clip in the current style to data/renders/preview/ (no DB changes)."""
-    from .preview import preview_clip
+    """Render an existing clip in the current style to data/renders/preview/ (no DB changes).
+    --new-headline regenerates headline + caption first (printed, used for the preview); --save writes them."""
+    from .approval import save_copy
+    from .preview import new_copy, preview_clip
     from .worker import Worker
 
     cfgm, db = _init("preview", args.config)
-    out = preview_clip(Worker(cfgm, db, startup=False), args.clip_id)
-    print(f"wrote {out} and {out.with_suffix('.png')}")
+    worker = Worker(cfgm, db, startup=False)
+    headline = None
+    if args.new_headline:
+        res = new_copy(worker, args.clip_id)
+        r = res.get("rating") or {}
+        print(f"old headline: {res['old_headline']}")
+        print(f"new headline: {res['headline']}")
+        print(f"old caption:  {res['old_caption']!r}")
+        print(f"new caption:  {res['caption']!r}")
+        print(f"hashtags:     {' '.join(res['hashtags'])}")
+        print(f"source: {res['source']}" + (f", self-check {r.get('headline')}/10 headline, {r.get('caption')}/10 caption"
+                                           f" ({r.get('why', '')})" if r else ""))
+        if res.get("problems"):
+            print(f"note: the LLM's last attempt broke: {'; '.join(res['problems'])[:300]}")
+        headline = res["headline"]
+        if args.save:
+            print(save_copy(db, args.clip_id, res))
+    elif args.save:
+        print("--save needs --new-headline")
+        return 2
+    if not args.no_render:
+        out = preview_clip(worker, args.clip_id, headline=headline)
+        print(f"wrote {out} and {out.with_suffix('.png')}")
     return 0
 
 
@@ -231,6 +254,10 @@ def main(argv: list[str] | None = None) -> int:
     ph.set_defaults(fn=cmd_preview_headline)
     pc = sub.add_parser("preview-clip", help="render a clip in the current style to data/renders/preview/")
     pc.add_argument("clip_id", type=int)
+    pc.add_argument("--new-headline", action="store_true", help="regenerate headline + caption (printed, not saved)")
+    pc.add_argument("--save", action="store_true", help="with --new-headline: write them to the clip (unposted only), "
+                    "then the worker re-renders it and asks for approval")
+    pc.add_argument("--no-render", action="store_true", help="only print the new copy")
     pc.set_defaults(fn=cmd_preview_clip)
     ra = sub.add_parser("reanalyze", help="re-run detection + story selection on a campaign's sources")
     ra.add_argument("--campaign", required=True)

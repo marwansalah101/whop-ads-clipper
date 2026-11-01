@@ -336,20 +336,43 @@ class RenderCfg(_Base):
     face_model: Optional[str] = None        # YuNet onnx; default data/models/face_detection_yunet_2023mar.onnx
 
 
+HEADLINE_STYLE_DEFAULTS = {
+    # plain: white text, no box, left-aligned over a black (or dark blurred) canvas
+    "plain": {"background": "black", "font_px": 54, "weight": 600, "line_height": 1.15, "max_lines": 3, "min_lines": 1, "max_chars": 40,
+              "pad_x": 0, "pad_y": 0, "radius": 0, "overlap_px": 0},
+    # box: one merged white block with black text (TikTok text background)
+    "box": {"background": "blur", "font_px": 66, "weight": 600, "line_height": 1.12, "max_lines": 3, "min_lines": 2, "max_chars": 22,
+            "pad_x": 24, "pad_y": 10, "radius": 20, "overlap_px": 12},
+}
+
+
 class HeadlineCfg(_Base):
-    """The headline block: one merged white shape (TikTok text-background style) with black text."""
-    font_px: int = Field(default=66, ge=24, le=140)       # at 1080 px width
-    weight: int = Field(default=600, ge=100, le=900)      # variable-font weight (600 SemiBold, 700 Bold)
-    pad_x: int = Field(default=24, ge=0)
-    pad_y: int = Field(default=10, ge=0)                  # per line; lines overlap so the block has no gaps
-    radius: int = Field(default=20, ge=0)                 # outer corners and joins between lines
-    line_height: float = Field(default=1.12, ge=0.9, le=2.0)  # x font_px
-    max_chars: int = Field(default=22, ge=8)              # per line, balanced breaks
-    max_lines: int = Field(default=3, ge=1, le=4)
-    min_lines: int = Field(default=2, ge=1, le=4)         # short headlines still break into 2 lines
-    overlap_px: int = 12                                  # block bottom overlaps the video top by this much
+    """The on-screen headline. Unset values take the style's defaults (see ``effective()``)."""
+    style: Literal["plain", "box"] = "plain"
+    background: Optional[Literal["black", "blur"]] = None   # behind the video; default plain: black, box: blur
+    font_px: Optional[int] = Field(default=None, ge=24, le=140)       # at 1080 px width
+    weight: Optional[int] = Field(default=None, ge=100, le=900)       # variable-font weight (600 SemiBold)
+    line_height: Optional[float] = Field(default=None, ge=0.9, le=2.0)  # x font_px
+    max_lines: Optional[int] = Field(default=None, ge=1, le=4)
+    min_lines: Optional[int] = Field(default=None, ge=1, le=4)
+    max_chars: Optional[int] = Field(default=None, ge=8)  # box: per-line target; plain breaks by pixel width
+    # plain
+    side_margin: int = 40           # px from the frame/video edge; text is left-aligned there
+    gap_px: int = 24                # bottom of the text above the video top
+    center_frac: float = 0.6        # a single line narrower than this share of the width is centred
+    blur_darken: float = 0.45       # plain text over a blurred background needs a darker fill
+    # box
+    pad_x: Optional[int] = Field(default=None, ge=0)
+    pad_y: Optional[int] = Field(default=None, ge=0)      # per line; lines overlap so the block has no gaps
+    radius: Optional[int] = Field(default=None, ge=0)     # outer corners and joins between lines
+    overlap_px: Optional[int] = None                      # box bottom overlaps the video top by this much
     font: Optional[str] = None        # path; default TikTok Sans (install.sh), then Inter SemiBold, then DejaVu Bold
     emoji_font: Optional[str] = None  # path; default Noto Color Emoji
+
+    def effective(self) -> "HeadlineCfg":
+        """A copy with every unset value filled from the style's defaults."""
+        d = HEADLINE_STYLE_DEFAULTS[self.style]
+        return self.model_copy(update={k: v for k, v in d.items() if getattr(self, k) is None})
 
 
 class GateCfg(_Base):

@@ -14,8 +14,8 @@ from ..db import Database, dumps, loads
 from ..errors import SelectionError
 from ..timeutil import local_day_start
 from .. import media
-from ..story import (StorySegment, assign_zoom, refine, segments_to_json, story_range, total_length,
-                     validate_segments)
+from ..story import (END_MIN_AFTER_S, MIN_SEG_S, StorySegment, assign_zoom, ending_cut, last_activity, refine,
+                     segments_to_json, story_range, total_length, validate_segments)
 from ..transcribe import Segment, segments_from_json, slice_segments, words_in_range
 from .base import (BatchOutput, CampaignBrief, CandidateInfo, Decision, LLMProvider, OUTPUT_SCHEMA, build_prompt,
                    caption_body, categorize, enforce_quota, parse_output, validate_partial)
@@ -89,8 +89,23 @@ def brief_for(camp: Campaign, remaining: int, cfg: Optional[AppConfig] = None) -
                       list(r.banned_words), max(0, remaining), list(camp.extra_hashtags), people=list(camp.people),
                       brief=camp.brief, caption_format=camp.caption_format)
     if cfg is not None:
-        b.headline_max_chars, b.headline_max_lines = cfg.headline.max_chars, cfg.headline.max_lines
+        h = cfg.headline.effective()
+        b.headline_max_chars, b.headline_max_lines = h.max_chars, h.max_lines
+        b.headline_fit = _fit_for(cfg)
     return b
+
+
+_fit_cache: dict = {}
+
+
+def _fit_for(cfg: AppConfig):
+    """Cached plain-style line counter for this headline config (fonts load once per process)."""
+    from ..headline import headline_fit
+
+    key = cfg.headline.model_dump_json()
+    if key not in _fit_cache:
+        _fit_cache[key] = headline_fit(cfg.headline, cfg.render.width, (cfg.data_dir / "fonts",))
+    return _fit_cache[key]
 
 
 def llm_select(provider: LLMProvider, cands: list[CandidateInfo], briefs: dict[str, CampaignBrief],
@@ -177,9 +192,12 @@ def rating_prompt(items: list[dict]) -> str:
     return "\n".join([
         "You review short-form clip copy before it is posted.",
         "For each item rate 1-10 how much the HEADLINE and the CAPTION each sound like a real 19-year-old clip page wrote",
-        "them: plain, casual, past tense, who did what, like texting a friend. Stiff, generic, over-written or AI-sounding",
-        "copy scores low (\"becomes a\", \"then comes\", \"a whole situation\", announcer tone). A quote headline only",
-        "scores high if the quote is funny on its own. Give a one-line reason. Answer with JSON only.",
+        "them: plain, casual, usually past tense, who did what, like texting a friend. Casual internet tone is GOOD,",
+        "not a flaw: a missing apostrophe (didnt), one CAPS word for emphasis, a short question to the viewer.",
+        "Stiff, generic, over-written or AI-sounding copy scores low (\"becomes a\", \"then comes\",",
+        "\"a whole situation\", announcer tone). A quote headline only scores high if the quote is funny on its own.",
+        "Examples that score 9: \"She definitely didnt expect her friend to say THAT 😂\", \"Would you say that's fair? 😂\",",
+        "\"This is exactly why the WHOLE internet loves her 😂🙏\". Give a one-line reason. Answer with JSON only.",
         json.dumps(items, ensure_ascii=False, indent=1),
     ])
 
@@ -240,14 +258,17 @@ def window_segments(transcript_json: Optional[str], start: float, end: float) ->
 
 
 def refine_story(segs: list[StorySegment], media_path: str, words, win: tuple[float, float], min_s: float, max_s: float,
-                 cfg: AppConfig, energy_fn: Callable = media.rms_series) -> list[StorySegment]:
-    """Trim silence at segment edges (energy VAD), snap cuts to word boundaries, assign zoom.
+                 cfg: AppConfig, energy_fn: Callable = media.rms_series,
+                 motion_fn: Optional[Callable] = media.motion_series) -> list[StorySegment]:
+    """Trim silence at segment edges (energy VAD), snap cuts to word boundaries, end the clip at most
+    1.5 s after the last speech/reaction (dropping trailing frames without movement), assign zoom.
 
     Falls back to the unrefined segments if refinement would break the story rules.
     """
     energy, offset = None, win[0]
+    usable = bool(media_path) and os.path.isfile(media_path)
     try:
-        if media_path and os.path.isfile(media_path) and media.has_audio(media_path):
+        if usable and media.has_audio(media_path):
             energy = energy_fn(media_path, hop_s=STORY_ENERGY_HOP, start=win[0], dur=win[1] - win[0])
     except Exception as e:  # energy is an optimisation; words still snap the cuts
         log.warning("story edge energy unavailable for %s: %s", media_path, e)
@@ -256,7 +277,48 @@ def refine_story(segs: list[StorySegment], media_path: str, words, win: tuple[fl
         lo, _ = story_range(min_s, max_s)
         log.info("refined story invalid (total %.1fs, min %.1fs); keeping the selector's cuts", total_length(out), lo)
         out = [StorySegment(s.start, s.end, s.role) for s in segs]
+    out = trim_dead_ending(out, media_path if usable else None, words, energy, offset, win, min_s, max_s, motion_fn)
     return assign_zoom(out, cfg.render.reaction_zoom, cfg.render.reveal_zoom)
+
+
+def trim_dead_ending(segs: list[StorySegment], media_path: Optional[str], words, energy, offset: float,
+                     win: tuple[float, float], min_s: float, max_s: float,
+                     motion_fn: Optional[Callable] = media.motion_series) -> list[StorySegment]:
+    """End on the payoff: last segment ends <= 1.5 s after the last speech/reaction, minus trailing frames
+    with no movement.  If that makes the story too short, the first segment starts earlier instead; if it
+    would fall under the campaign minimum, the original ending is kept."""
+    if not segs:
+        return segs
+    last = segs[-1]
+    activity = last_activity(last, words, energy, STORY_ENERGY_HOP, offset)
+    if activity is None or last.end - activity <= END_MIN_AFTER_S + 0.05:
+        return segs
+    motion = None
+    if media_path and motion_fn is not None:
+        try:
+            from ..heavy import heavy_job
+
+            with heavy_job("ending"):
+                motion = motion_fn(media_path, activity, last.end - activity)
+        except Exception as e:
+            log.debug("motion check unavailable for %s: %s", media_path, e)
+    new_end, why = ending_cut(last, activity, motion)
+    cut = last.end - new_end
+    if cut < 0.1 or new_end - last.start < MIN_SEG_S:
+        return segs
+    out = [StorySegment(x.start, x.end, x.role, x.zoom, x.cx, x.cy) for x in segs]
+    out[-1].end = new_end
+    lo, _hi = story_range(min_s, max_s)
+    deficit = lo - total_length(out)
+    if deficit > 0:  # make up the length with more setup, never with the dead ending
+        first = out[0]
+        first.start = round(max(win[0], first.start - deficit), 3)
+    if total_length(out) < min_s - 0.05:
+        log.info("ending not trimmed: %.1fs would leave %.1fs (< campaign minimum %.0fs)", cut, total_length(out), min_s)
+        return segs
+    log.info("ending trimmed %.1fs: %.1f -> %.1f (%s)%s", cut, last.end, new_end, why,
+             f"; setup starts {segs[0].start - out[0].start:.1f}s earlier" if out[0].start < segs[0].start else "")
+    return out
 
 
 def story_clip_fields(d: Decision, r, cfg: AppConfig, camp: Campaign, energy_fn: Callable = media.rms_series) -> dict:

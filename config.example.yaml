@@ -68,15 +68,14 @@ render:
   reveal_zoom: 0.85              # optional final reveal segment
   captions_model: small.en       # captions: words re-transcribes the FINAL clip with this model
 
-headline:                        # the headline block (tune with: python -m clipper preview-headline "text")
-  font_px: 66                    # at 1080 px width
-  weight: 600                    # TikTok Sans is variable: 600 SemiBold, 700 Bold
-  pad_x: 24
-  pad_y: 10                      # per line; lines overlap into one merged block
-  radius: 20                     # outer corners and the joins between lines
-  line_height: 1.12
-  max_chars: 22                  # per line, balanced breaks, 2-3 lines
-  overlap_px: 12                 # block bottom overlaps the video top
+headline:                        # tune with: python -m clipper preview-headline "text" --frame some.mp4
+  style: plain                   # plain: white text, no box (default) | box: merged white block, black text
+  background: black              # plain: black (default) or blur (darkened 45 %); box defaults to blur
+  # font_px: 54                  # unset = style default (plain 54, box 66); weight 600 SemiBold
+  # line_height: 1.15            # plain 1.15, box 1.12
+  side_margin: 40                # plain: left edge of the text; a single line under 60 % width is centred
+  gap_px: 24                     # plain: text bottom sits this far above the video
+  # box only: pad_x 24, pad_y 10, radius 20, overlap_px 12, max_chars 22
   font: null                     # default: TikTok Sans (install.sh), else Inter SemiBold
   emoji_font: null               # default: Noto Color Emoji
 

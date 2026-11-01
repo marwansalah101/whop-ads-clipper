@@ -135,7 +135,7 @@ def test_long_vod_gets_a_candidate_every_8_minutes():
 
 # ------------------------------------------------------------------------------ queue purge (item 4)
 def _queued_clip(db, cid, media, render_style, owner_state=None, post_status="queued", tmp_path=None):
-    render = tmp_path / f"r{render_style}{owner_state}{post_status}.mp4"
+    render = tmp_path / f"r{str(render_style).replace('/', '_')}{owner_state}{post_status}.mp4"
     render.write_bytes(b"\0" * 100)
     cand = db.insert("candidates", campaign_id=cid, source_key="file:1", media_path=str(media), win_start=0, win_end=60)
     clip = db.insert("clips", campaign_id=cid, candidate_id=cand, source_key="file:1", media_path=str(media), start=0,
@@ -154,16 +154,17 @@ def test_purge_old_style_and_unapproved_queue(db, tmp_path, video60):
     camp = cfg.campaigns[0]
     old = _queued_clip(db, ids["c"], video60, None, tmp_path=tmp_path)                    # pre-headline render
     split = _queued_clip(db, ids["c"], video60, "split", tmp_path=tmp_path)
-    unapproved = _queued_clip(db, ids["c"], video60, "headline", tmp_path=tmp_path)       # queued before approval
-    approved = _queued_clip(db, ids["c"], video60, "headline", owner_state="approved", tmp_path=tmp_path)
+    unapproved = _queued_clip(db, ids["c"], video60, "headline/plain", tmp_path=tmp_path)  # queued before approval
+    approved = _queued_clip(db, ids["c"], video60, "headline/plain", owner_state="approved", tmp_path=tmp_path)
+    boxed = _queued_clip(db, ids["c"], video60, "headline", owner_state="approved", tmp_path=tmp_path)  # box era
     posted = _queued_clip(db, ids["c"], video60, None, post_status="published", tmp_path=tmp_path)
     stats = approval.purge_queue(db, cfg, camp)
-    assert stats == {"old_style": 2, "to_approval": 1}
+    assert stats == {"old_style": 3, "to_approval": 1}  # pre-headline, split, and the box-style render
 
     def statuses(clip):
         return sorted(r["status"] for r in db.all("SELECT status FROM posts WHERE clip_id = ?", (clip,)))
 
-    assert statuses(old) == statuses(split) == statuses(unapproved) == ["discarded", "discarded"]
+    assert statuses(old) == statuses(split) == statuses(unapproved) == statuses(boxed) == ["discarded", "discarded"]
     assert statuses(approved) == ["queued", "queued"]
     assert statuses(posted) == ["published", "queued"]                                    # posted clips untouched
     assert db.scalar("SELECT owner_state FROM clips WHERE id = ?", (unapproved,)) == "pending"

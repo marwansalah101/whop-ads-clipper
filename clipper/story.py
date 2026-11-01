@@ -255,6 +255,51 @@ def refine(segs: Sequence[StorySegment], words: Sequence[Word], energy=None, hop
     return out
 
 
+END_PAD_S = 1.5          # the clip ends at most this long after the last speech/reaction
+END_MIN_AFTER_S = 0.4    # ...and never closer than this to it
+END_MOTION_PAD_S = 0.3   # keep this much after the last movement
+
+
+def last_activity(seg: StorySegment, words: Sequence[Word], energy=None, hop: float = 0.05,
+                  offset: float = 0.0) -> Optional[float]:
+    """Last speech or audible reaction (laugh, scream) inside ``seg``: the later of the last word end and
+    the last loud audio frame (same threshold as edge trimming)."""
+    t = None
+    inside = [w.end for w in words if seg.start <= w.start < seg.end]
+    if inside:
+        t = min(seg.end, max(inside))
+    if energy is not None and len(energy):
+        i0 = max(0, int((seg.start - offset) / hop))
+        i1 = min(len(energy), int(math.ceil((seg.end - offset) / hop)))
+        frames = list(energy[i0:i1])
+        if frames:
+            thr = max(0.008, 0.35 * sorted(frames)[len(frames) // 2])
+            loud = [k for k, v in enumerate(frames) if v >= thr]
+            if loud:
+                ta = min(seg.end, offset + (i0 + loud[-1] + 1) * hop)
+                t = ta if t is None else max(t, ta)
+    return t
+
+
+def ending_cut(seg: StorySegment, activity: float, motion=None) -> tuple[float, str]:
+    """Where the last segment should end: <= END_PAD_S after the last activity, then trailing frames
+    without movement (subject left, empty frame) are dropped.  ``motion`` = (times, values) covering
+    [activity, end].  Returns (end, reason)."""
+    cap = min(seg.end, activity + END_PAD_S)
+    end, why = cap, f"last speech/reaction {activity:.1f}"
+    if motion is not None and len(motion[0]):
+        times, vals = motion
+        sel = [(t, v) for t, v in zip(times, vals) if activity <= t <= cap]
+        if sel:
+            ordered = sorted(v for _, v in sel)
+            thr = max(1.5, 0.3 * ordered[int(len(ordered) * 0.75)])
+            moving = [t for t, v in sel if v > thr]
+            last_move = max(moving) if moving else activity
+            end = min(cap, max(activity + END_MIN_AFTER_S, last_move + END_MOTION_PAD_S))
+            why += f", motion until {last_move:.1f}"
+    return round(end, 3), why
+
+
 def assign_zoom(segs: Sequence[StorySegment], reaction_zoom: float = 1.3, reveal_zoom: float = 0.85) -> list[StorySegment]:
     for s in segs:
         if s.role == "reaction":

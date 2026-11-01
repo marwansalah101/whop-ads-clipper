@@ -182,6 +182,27 @@ _SIL_START = re.compile(r"silence_start:\s*(-?[\d.]+)")
 _SIL_END = re.compile(r"silence_end:\s*(-?[\d.]+)")
 
 
+def motion_series(src: str | Path, start: float, dur: float, fps: int = 10, width: int = 160,
+                  timeout: float = 120) -> tuple[np.ndarray, np.ndarray]:
+    """(times, motion) for ``[start, start+dur]``: mean absolute grey-level change (0-255) between
+    consecutive frames at ``width`` px / ``fps``; ``times`` are the later frame of each pair (media time)."""
+    if dur <= 0:
+        return np.zeros(0), np.zeros(0)
+    height = max(2, int(round(width * 9 / 16 / 2)) * 2)
+    res = run([FFMPEG, "-nostdin", "-hide_banner", "-loglevel", "error", "-ss", f"{max(0.0, start):.3f}", "-t",
+               f"{dur:.3f}", "-i", str(src), "-an", "-vf", f"fps={fps},scale={width}:{height}:flags=area,format=gray",
+               "-f", "rawvideo", "-"], timeout=timeout)
+    frame = width * height
+    data = np.frombuffer(res.stdout, dtype=np.uint8)
+    n = len(data) // frame
+    if n < 2:
+        return np.zeros(0), np.zeros(0)
+    frames = data[: n * frame].reshape(n, frame).astype(np.int16)
+    motion = np.abs(np.diff(frames, axis=0)).mean(axis=1)
+    times = max(0.0, start) + np.arange(1, n) / fps
+    return times, motion
+
+
 def silence_ratio(src: str | Path, start: float, dur: float, noise_db: float = -35.0, min_silence_s: float = 0.5,
                   timeout: float = 600) -> float:
     """Fraction of [start, start+dur] that is silent (no audio stream => 1.0)."""

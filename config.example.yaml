@@ -71,6 +71,9 @@ live:
   buffer_minutes: 15
   buffer_max_mb: 2500            # hard cap per streamer buffer (disk)
   ringbuffer_mb: 8               # streamlink RAM buffer per streamer (capture service MemoryMax=300M)
+  keyless_poll_interval_s: 90    # no Twitch keys: streamlink --json live check per channel
+  keyless_max_backoff_s: 300     # on check errors back off up to 5 min...
+  keyless_alert_after_min: 30    # ...and alert after 30 min of failures
   quality: "720p60,720p,best"
   pre_s: 40
   post_s: 20

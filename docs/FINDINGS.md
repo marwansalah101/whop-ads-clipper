@@ -252,3 +252,36 @@ stage and warns above 1.4 GiB.
   3 hours, with the Available buttons.
 * **"Queue stuck" alerts** now only count time when an availability window was open. Waiting while you're away
   is expected.
+
+## 9. Keyless Twitch (no developer app) (2026-11-02)
+
+* **Live check via `streamlink --json https://www.twitch.tv/<channel>`** (checked against the installed streamlink 8.6.3 source):
+  * **Live:** prints `{"plugin": "twitch", "metadata": {id, author, category, title}, "streams": {...}}` and exits 0.
+  * **Offline:** the Twitch plugin gets an empty access token and raises `NoStreamsError`. The CLI then prints
+    `{"error": "No playable streams found on this URL: …"}` and exits 1.
+  * **A channel that doesn't exist takes the same path,** so it's indistinguishable from offline. A typo in a
+    streamer name would look like "offline forever". `python -m clipper check` therefore confirms each channel
+    exists with a one-item yt-dlp VOD lookup (yt-dlp reports a missing user explicitly).
+  * **Real failures** (network, Twitch API errors, `PluginError`, timeouts) produce other error text. clipper treats
+    them as errors, not "offline": it backs off from 90 s, doubling up to 5 min, and alerts after 30 minutes of
+    continuous failure.
+  * Both streamlink and yt-dlp use Twitch's public web client id, not your keys. They can break when Twitch changes
+    its web API; keeping streamlink and yt-dlp updated (`pip install -U`) is the fix. Recording already depended on
+    streamlink, so this adds no new kind of dependency.
+* **Cost on the 2 GiB box:** each check starts a short-lived Python process: about 1 s of CPU and 40–50 MB RSS,
+  counted in the capture service's 300M limit.
+  * Checks for different channels run one at a time in a background thread, so a slow check never stalls spike
+    detection or chat processing.
+  * A channel that is live, whose recorder is running and producing segments, is **not polled at all**: the
+    segments prove it's live. That avoids an extra streamlink process next to the recorder at the moment memory is
+    tightest.
+  * When the recorder dies, the channel is re-checked immediately to decide between "stream ended" and "reconnect".
+* **Helix stays preferred** when `TWITCH_CLIENT_ID`/`SECRET` are set: one request covers every channel. If the keys
+  stop working at runtime (auth error), clipper alerts and **falls back to keyless mode for an hour** before trying
+  Helix again, instead of stopping capture.
+* **VODs:** `yt-dlp --flat-playlist -J "https://www.twitch.tv/<channel>/videos?filter=archives&sort=time"` lists
+  past broadcasts (`v<id>`, URL, title, duration, views) with no keys. With keys, Helix `users` then
+  `videos?type=archive` is used instead. **No current clipper feature consumes VODs** (live mode works from the live
+  buffer), so this is a helper plus `python -m clipper twitch-vods <channel>`, ready for a future feature and used
+  by `check` to validate channel names.
+* **Chat:** anonymous IRC (`justinfan…`) never needed keys, and that's unchanged.

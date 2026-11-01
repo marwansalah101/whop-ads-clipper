@@ -66,20 +66,46 @@ def validate_all(cfg: AppConfig, db: Database, refresh: bool = True) -> list[Che
             out.append(CheckResult("instagram", False, f"could not reach the Graph API: {e}"))
         except AuthError as e:
             out.append(CheckResult("instagram", False, str(e)))
-    # twitch (only if live campaigns exist)
+    # twitch (only if live campaigns exist): Helix with keys, otherwise keyless mode
     if cfg.active_campaigns("live_twitch"):
-        try:
-            from ..capture.twitch import HelixClient
-
-            HelixClient.from_env().app_token(force=True)
-            out.append(CheckResult("twitch", True, "app access token OK"))
-        except Exception as e:
-            out.append(CheckResult("twitch", False, str(e)))
-        for b in ("streamlink", "ffmpeg"):
-            out.append(CheckResult(b, shutil.which(b) is not None, shutil.which(b) or "not on PATH"))
+        out += check_twitch(cfg)
     # llm chain
     out += check_llm(cfg)
     return out
+
+
+def check_twitch(cfg: AppConfig, vods_fn=None) -> list[CheckResult]:
+    from ..capture.twitch import HelixClient, has_helix_keys
+    from ..capture.vods import ChannelNotFound, list_vods
+
+    res: list[CheckResult] = []
+    helix = None
+    if has_helix_keys():
+        try:
+            helix = HelixClient.from_env()
+            helix.app_token(force=True)
+            res.append(CheckResult("twitch", True, "Helix API (app access token OK)"))
+        except Exception as e:
+            res.append(CheckResult("twitch", False, f"Helix keys set but rejected: {e} "
+                                                    "(remove TWITCH_CLIENT_ID/SECRET to use keyless mode)"))
+            helix = None
+    else:
+        res.append(CheckResult("twitch", True, f"keyless mode: live status via streamlink --json every "
+                                                f"{cfg.live.keyless_poll_interval_s}s, VODs via yt-dlp, chat via anonymous IRC"))
+    bins = ["streamlink", "ffmpeg"] + ([] if helix else ["yt-dlp"])
+    for b in bins:
+        res.append(CheckResult(b, shutil.which(b) is not None, shutil.which(b) or "not on PATH"))
+    lookup = vods_fn or (lambda login: list_vods(login, limit=1, helix=helix))
+    for camp in cfg.active_campaigns("live_twitch"):
+        for login in camp.twitch_source.streamers:
+            try:
+                vods = lookup(login)
+                res.append(CheckResult(f"ch:{login}", True, f"channel exists ({len(vods)} recent VOD{'s' if len(vods) != 1 else ''} found)"))
+            except ChannelNotFound as e:
+                res.append(CheckResult(f"ch:{login}", False, f"{e}: fix the name in config.yaml"))
+            except Exception as e:  # network/transient: don't fail the check on it
+                res.append(CheckResult(f"ch:{login}", True, f"could not verify channel ({e})"))
+    return res
 
 
 def check_llm(cfg: AppConfig, runner=None) -> list[CheckResult]:

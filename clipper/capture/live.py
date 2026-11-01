@@ -5,18 +5,19 @@ import logging
 import signal
 import sys
 import time
+from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 from typing import Callable, Optional
 
 from .. import media
-from ..alerts import alert
+from ..alerts import alert, clear_alert
 from ..config import AppConfig, ConfigManager
 from ..db import Database, dumps
 from ..detect.spikes import Spike, SpikeDetector
 from ..errors import AuthError, TransientError
 from .buffer import SegmentBuffer, SegmentRecorder
 from .chat import TwitchChat
-from .twitch import HelixClient
+from .twitch import HelixClient, StreamlinkLiveChecker, has_helix_keys
 
 log = logging.getLogger(__name__)
 
@@ -158,13 +159,24 @@ class StreamerMonitor:
 
 
 class CaptureService:
-    def __init__(self, cfgm: ConfigManager, db: Database, helix: HelixClient,
+    def __init__(self, cfgm: ConfigManager, db: Database, helix: Optional[HelixClient],
                  recorder_factory: Optional[Callable[[str, Path], SegmentRecorder]] = None,
                  chat_factory: Optional[Callable[[str], TwitchChat]] = None,
-                 rms_fn: Callable = media.rms_series):
+                 rms_fn: Callable = media.rms_series, keyless_checker: Optional[StreamlinkLiveChecker] = None,
+                 executor: Optional[ThreadPoolExecutor] = None):
         self.cfgm = cfgm
         self.db = db
         self.helix = helix
+        live = cfgm.get().live
+        self.keyless = keyless_checker or StreamlinkLiveChecker(live.keyless_check_timeout_s, extra_args=live.streamlink_args)
+        self.executor = executor or ThreadPoolExecutor(max_workers=1, thread_name_prefix="live-check")
+        self.helix_disabled_until = 0.0
+        # per-channel keyless state
+        self.kl_next: dict[str, float] = {}
+        self.kl_failures: dict[str, int] = {}
+        self.kl_first_fail: dict[str, float] = {}
+        self.kl_pending: dict[str, Future] = {}
+        self.kl_died_checked: set[str] = set()
         cfg = cfgm.get()
         self.recorder_factory = recorder_factory or (lambda login, d: SegmentRecorder(login, d, self.cfg.live))
         self.chat_factory = chat_factory or (lambda login: TwitchChat(login, cfg.live.irc_host, cfg.live.irc_port, cfg.live.irc_tls))
@@ -181,15 +193,15 @@ class CaptureService:
 
     @classmethod
     def from_env(cls, cfgm: ConfigManager, db: Database) -> "CaptureService":
-        try:
-            helix = HelixClient.from_env()
-        except AuthError as e:
-            if cfgm.get().active_campaigns("live_twitch"):
-                log.critical("FATAL: %s", e)
-                print(f"FATAL: {e}", file=sys.stderr)
-                sys.exit(EXIT_CONFIG)
-            helix = None  # type: ignore[assignment]
-        return cls(cfgm, db, helix)  # type: ignore[arg-type]
+        """Helix when TWITCH_CLIENT_ID/SECRET are set; otherwise keyless (streamlink) live checks."""
+        helix = HelixClient.from_env() if has_helix_keys() else None
+        log.info("twitch live status: %s", "Helix API" if helix else
+                 f"keyless mode (streamlink --json every {cfgm.get().live.keyless_poll_interval_s}s)")
+        return cls(cfgm, db, helix)
+
+    @property
+    def mode(self) -> str:
+        return "helix" if self.helix is not None and time.time() >= self.helix_disabled_until else "keyless"
 
     def streamer_campaigns(self) -> dict[str, list[int]]:
         out: dict[str, list[int]] = {}
@@ -217,7 +229,10 @@ class CaptureService:
         return mapping
 
     def poll_live(self, now: float) -> None:
-        if self.helix is None or not self.monitors:
+        if not self.monitors:
+            return
+        if self.helix is None or now < self.helix_disabled_until:
+            self.poll_keyless(now)
             return
         backoff = min(600.0, self.cfg.live.poll_interval_s * (2 ** self.poll_failures)) if self.poll_failures else 0
         if now - self.last_poll < max(self.cfg.live.poll_interval_s, backoff):
@@ -226,8 +241,11 @@ class CaptureService:
         try:
             status = self.helix.live_streams(list(self.monitors))
         except AuthError as e:
-            self.poll_failures += 1
-            alert(self.db, "twitch_auth", f"Twitch Helix auth failed: {e}", self.cfg.ops.alert_cooldown_h)
+            self.poll_failures = 0
+            self.helix_disabled_until = now + 3600
+            alert(self.db, "twitch_auth", f"Twitch Helix auth failed ({e}); using keyless mode (streamlink) for the next hour.",
+                  self.cfg.ops.alert_cooldown_h)
+            self.poll_keyless(now)
             return
         except TransientError as e:
             self.poll_failures += 1
@@ -236,6 +254,68 @@ class CaptureService:
         self.poll_failures = 0
         for login, info in status.items():
             self.monitors[login].set_live(info is not None, now, info)
+
+    # ------------------------------------------------------------------ keyless (no Twitch app)
+    def _recording_fresh(self, login: str, now: float) -> bool:
+        mon = self.monitors[login]
+        if not (mon.live and mon.recorder.running()):
+            return False
+        age = self.db.heartbeat_age(f"segments:{login}", now)
+        started = mon.recorder.started_at or now
+        return (age is not None and age < 60) or (age is None and now - started < 120)
+
+    def poll_keyless(self, now: float) -> None:
+        """One `streamlink --json` check per channel, every 90 s, in a background thread."""
+        live = self.cfg.live
+        for login, fut in list(self.kl_pending.items()):
+            if not fut.done():
+                continue
+            del self.kl_pending[login]
+            if login not in self.monitors:
+                continue
+            try:
+                info = fut.result()
+            except TransientError as e:
+                self._keyless_failed(login, str(e), now)
+                continue
+            except Exception as e:  # unexpected parse/runtime problem: treat like a failed check
+                self._keyless_failed(login, repr(e), now)
+                continue
+            if self.kl_failures.get(login):
+                log.info("keyless check for %s recovered after %d failure(s)", login, self.kl_failures[login])
+                clear_alert(self.db, f"keyless_check:{login}")
+            self.kl_failures[login] = 0
+            self.kl_first_fail.pop(login, None)
+            self.kl_next[login] = now + live.keyless_poll_interval_s
+            self.monitors[login].set_live(info is not None, now, info)
+        for login, mon in self.monitors.items():
+            recorder_died = (mon.live and mon.recorder.started_at is not None  # started before, now gone:
+                             and not mon.recorder.running())                 # stream ended, or a reconnect?
+            if not recorder_died:
+                self.kl_died_checked.discard(login)
+            force = recorder_died and login not in self.kl_died_checked and not self.kl_failures.get(login)
+            if login in self.kl_pending or (now < self.kl_next.get(login, 0) and not force):
+                continue
+            if force:
+                self.kl_died_checked.add(login)  # one immediate re-check per recorder exit
+            if self._recording_fresh(login, now):
+                # segments keep arriving: it's live; skip the extra streamlink process
+                self.kl_next[login] = now + live.keyless_poll_interval_s
+                continue
+            self.kl_pending[login] = self.executor.submit(self.keyless.check, login)
+
+    def _keyless_failed(self, login: str, err: str, now: float) -> None:
+        live = self.cfg.live
+        n = self.kl_failures.get(login, 0) + 1
+        self.kl_failures[login] = n
+        first = self.kl_first_fail.setdefault(login, now)
+        delay = min(live.keyless_max_backoff_s, live.keyless_poll_interval_s * (2 ** (n - 1)))
+        self.kl_next[login] = now + delay
+        log.warning("keyless live check for %s failed (%d, next in %ds): %s", login, n, delay, err)
+        if now - first >= live.keyless_alert_after_min * 60:
+            alert(self.db, f"keyless_check:{login}",
+                  f"Twitch live check for {login} has failed for {(now - first) / 60:.0f} min (streamlink): {err[:200]}. "
+                  "Try `pip install -U streamlink` on the server.", self.cfg.ops.alert_cooldown_h, now=now)
 
     def tick(self, now: Optional[float] = None) -> list[int]:
         now = now or time.time()
@@ -265,4 +345,5 @@ class CaptureService:
         finally:
             for m in self.monitors.values():
                 m.shutdown()
+            self.executor.shutdown(wait=False, cancel_futures=True)
         return 0

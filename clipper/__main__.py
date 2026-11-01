@@ -102,6 +102,25 @@ def cmd_bench(args) -> int:
     return 1 if res["over_limit"] or failed else 0
 
 
+def cmd_twitch_vods(args) -> int:
+    """List recent past broadcasts (Helix with keys, yt-dlp without)."""
+    from .capture.twitch import HelixClient, has_helix_keys
+    from .capture.vods import ChannelNotFound, list_vods
+
+    _load_env()
+    helix = HelixClient.from_env() if has_helix_keys() else None
+    try:
+        vods = list_vods(args.channel.lower().lstrip("#"), limit=args.limit, helix=helix)
+    except ChannelNotFound as e:
+        print(e, file=sys.stderr)
+        return 1
+    print(f"{len(vods)} VOD(s) for {args.channel} via {'Helix' if helix else 'yt-dlp (keyless)'}:")
+    for v in vods:
+        mins = f"{v.duration_s / 60:.0f} min" if v.duration_s else "?"
+        print(f"  {v.id:<14} {mins:>8}  {v.url}  {v.title[:60]}")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="clipper")
     p.add_argument("-c", "--config", default=str(default_config_path()))
@@ -112,6 +131,10 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("bot", help="Telegram bot, digest, alerts, ops checks").set_defaults(fn=cmd_bot)
     sub.add_parser("check", help="validate config and all tokens").set_defaults(fn=cmd_check)
     sub.add_parser("check-config", help="validate config.yaml only").set_defaults(fn=cmd_check_config)
+    tv = sub.add_parser("twitch-vods", help="list a channel's recent past broadcasts (no Twitch keys needed)")
+    tv.add_argument("channel")
+    tv.add_argument("--limit", type=int, default=10)
+    tv.set_defaults(fn=cmd_twitch_vods)
     b = sub.add_parser("bench", help="time each heavy stage and report peak RSS")
     b.add_argument("--skip-whisper", action="store_true")
     b.add_argument("--seconds", type=int, default=60, help="synthetic source length")

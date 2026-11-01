@@ -1,10 +1,13 @@
-"""Twitch Helix (live status) client with app-access-token handling."""
+"""Twitch live status: Helix (when an app's keys exist) or keyless via `streamlink --json`."""
 from __future__ import annotations
 
+import json
 import logging
 import os
+import shutil
+import subprocess
 import time
-from typing import Optional
+from typing import Callable, Optional
 
 import httpx
 
@@ -71,3 +74,49 @@ class HelixClient:
             live = {d["user_login"].lower(): d for d in data if d.get("type") == "live"}
             return {l: live.get(l) for l in logins}
         raise AuthError("twitch", "helix rejected a fresh app token")
+
+
+def has_helix_keys(env: Optional[dict] = None) -> bool:
+    env = env if env is not None else os.environ
+    return bool(env.get("TWITCH_CLIENT_ID", "").strip() and env.get("TWITCH_CLIENT_SECRET", "").strip())
+
+
+OFFLINE_MARKER = "No playable streams found"
+
+
+class StreamlinkLiveChecker:
+    """Keyless live check: ``streamlink --json https://www.twitch.tv/<login>``.
+
+    streams present -> live (returns metadata); "No playable streams found" -> offline (None);
+    anything else -> TransientError (network, Twitch API change, rate limit).
+    """
+
+    def __init__(self, timeout_s: int = 45, binary: str = "streamlink", extra_args: Optional[list[str]] = None,
+                 runner: Callable[..., subprocess.CompletedProcess] = subprocess.run):
+        self.timeout_s = timeout_s
+        self.binary = binary
+        self.extra_args = list(extra_args or [])
+        self.runner = runner
+
+    def check(self, login: str) -> Optional[dict]:
+        binary = shutil.which(self.binary) or self.binary
+        cmd = [binary, "--json", "--loglevel", "warning", *self.extra_args, f"https://www.twitch.tv/{login}"]
+        try:
+            res = self.runner(cmd, capture_output=True, timeout=self.timeout_s)
+        except FileNotFoundError:
+            raise TransientError("streamlink not installed") from None
+        except subprocess.TimeoutExpired:
+            raise TransientError(f"streamlink check for {login} timed out") from None
+        out = (res.stdout or b"").decode("utf-8", "replace").strip()
+        try:
+            data = json.loads(out) if out else {}
+        except ValueError:
+            data = {}
+        if data.get("streams"):
+            meta = data.get("metadata") or {}
+            return {"title": meta.get("title"), "category": meta.get("category"), "author": meta.get("author"),
+                    "streams": sorted(data["streams"])}
+        err = data.get("error") or (res.stderr or b"").decode("utf-8", "replace").strip()[-300:] or f"exit {res.returncode}"
+        if OFFLINE_MARKER in err:
+            return None
+        raise TransientError(f"streamlink {login}: {err[:300]}")

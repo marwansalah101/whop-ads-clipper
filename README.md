@@ -116,7 +116,7 @@ nano ~/clipper/.env
 | Variable | Needed for | Where to get it |
 |---|---|---|
 | `TELEGRAM_BOT_TOKEN` | always | Telegram → @BotFather → `/newbot` |
-| `TWITCH_CLIENT_ID`, `TWITCH_CLIENT_SECRET` | live_twitch campaigns | https://dev.twitch.tv/console/apps → Register (category: Application Integration, redirect `http://localhost`) |
+| `TWITCH_CLIENT_ID`, `TWITCH_CLIENT_SECRET` | **optional** (live_twitch) | Leave empty for **keyless mode**: live status via `streamlink --json`, VODs via yt-dlp, chat via anonymous IRC. With a Twitch app (https://dev.twitch.tv/console/apps) the Helix API is used instead. |
 | `META_APP_ID`, `META_APP_SECRET` | Instagram | Meta app → App settings → Basic (used for `debug_token`; see 4.3) |
 | `ANTHROPIC_API_KEY` | only if you opt in to `anthropic_api` (see 4.5) | https://console.anthropic.com |
 
@@ -163,6 +163,13 @@ Posting rules (top-level `posting`):
 * **Limits:** at most 6 posts per day per platform, at least 90 minutes apart.
 * **Instagram:** also checked against its own 50-per-24h publishing limit.
 * **TikTok:** handoffs are sent only during availability windows, paced like the other platforms.
+
+**Twitch without a developer app:** leave `TWITCH_CLIENT_ID`/`TWITCH_CLIENT_SECRET` empty. `python -m clipper check` then
+shows `twitch keyless mode …` and confirms each streamer name exists. To list a channel's recent past broadcasts:
+
+```bash
+python -m clipper twitch-vods <channel>
+```
 
 ## 4. Credentials
 
@@ -513,7 +520,7 @@ Some campaigns require you to submit a post on Whop **within 30 minutes of it go
 
 **Live mode**
 
-1. Helix is polled every 60 s and starts or stops capture.
+1. Live status starts or stops capture. It comes from the Helix API every 60 s when Twitch keys are set; otherwise (**keyless mode**) from `streamlink --json` every 90 s per channel. A channel that's recording is not re-polled; when its recorder exits, it's checked once right away. On errors the check backs off to 5 min, and you get an alert after 30 min of failures. If the Helix keys fail at runtime, keyless mode is used for an hour.
 2. `streamlink | ffmpeg` writes 10 s segments into a rolling 15 min buffer with a hard size cap.
 3. Chat is read over anonymous IRC. A spike is a 5 s message rate with z > 3 against a 10 min baseline (and at least 2.5× the baseline mean).
 4. A spike gets a boost if audio RMS is more than 2× the rolling median within ±10 s.

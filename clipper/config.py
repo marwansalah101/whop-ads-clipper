@@ -328,6 +328,11 @@ class LiveCfg(_Base):
     max_per_hour: int = 6
     min_coverage: float = 0.8
     ringbuffer_mb: int = Field(default=8, ge=1)   # streamlink --ringbuffer-size (memory per streamer)
+    # keyless mode (no TWITCH_CLIENT_ID/SECRET): live status via `streamlink --json`
+    keyless_poll_interval_s: int = Field(default=90, ge=30)
+    keyless_max_backoff_s: int = Field(default=300, ge=60)
+    keyless_alert_after_min: int = Field(default=30, ge=5)
+    keyless_check_timeout_s: int = Field(default=45, ge=10)
     offline_grace_polls: int = 2
     streamlink_args: list[str] = Field(default_factory=list)
     irc_host: str = "irc.chat.twitch.tv"

@@ -573,6 +573,20 @@ Some campaigns require you to submit a post on Whop **within 30 minutes of it go
   * transcript similarity > 0.8, or
   * an overlapping source range with the same edit style. That means a start less than 5 s apart, or more than 75 % overlap.
 
+### Troubleshooting: transcription fails with `open() got an unexpected keyword argument 'metadata_errors'`
+
+PyAV 19 broke faster-whisper 1.2.1. Install the pinned version, then check:
+
+```bash
+~/clipper/.venv/bin/pip install "av>=18,<19"
+```
+
+```bash
+~/clipper/.venv/bin/python -m clipper check
+```
+
+`check` shows the `pyav` version and a `whisper` smoke test (2 s of generated audio). Re-running `./install.sh` does the same.
+
 ## 9. Development
 
 Tests run fully offline. They use synthetic ffmpeg media, fake chat logs, a fake IRC server and mocked APIs.

@@ -54,6 +54,26 @@ def _release_memory() -> None:
         pass
 
 
+def load_wav_16k(path: str | Path):
+    """16 kHz mono 16-bit PCM wav -> float32 numpy array, or None if the file is in any other format.
+
+    faster-whisper accepts arrays directly, so the audio never goes through ``av.open`` (PyAV API
+    changes, e.g. av 19 dropping ``metadata_errors``, can't break transcription).
+    """
+    import wave
+
+    import numpy as np
+
+    try:
+        with wave.open(str(path), "rb") as w:
+            if w.getframerate() != 16000 or w.getnchannels() != 1 or w.getsampwidth() != 2:
+                return None
+            frames = w.readframes(w.getnframes())
+    except (wave.Error, EOFError, OSError):
+        return None
+    return np.frombuffer(frames, dtype=np.int16).astype(np.float32) / 32768.0
+
+
 class WhisperTranscriber:
     """In-process faster-whisper.  With ``release_after_job`` the model is loaded per job and freed after."""
 
@@ -85,8 +105,9 @@ class WhisperTranscriber:
 
     def _transcribe_loaded(self, wav_path: str | Path) -> list[Segment]:
         model = self._load()
+        audio = load_wav_16k(wav_path)  # our own 16 kHz mono wav: skip PyAV decoding entirely
         segments, _info = model.transcribe(
-            str(wav_path),
+            audio if audio is not None else str(wav_path),
             language=self.cfg.language,
             word_timestamps=True,
             vad_filter=self.cfg.vad_filter,

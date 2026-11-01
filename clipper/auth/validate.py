@@ -70,6 +70,7 @@ def validate_all(cfg: AppConfig, db: Database, refresh: bool = True) -> list[Che
     if cfg.active_campaigns("live_twitch"):
         out += check_twitch(cfg)
     # llm chain
+    out += check_whisper(cfg)
     out += check_llm(cfg)
     return out
 
@@ -105,6 +106,55 @@ def check_twitch(cfg: AppConfig, vods_fn=None) -> list[CheckResult]:
                 res.append(CheckResult(f"ch:{login}", False, f"{e}: fix the name in config.yaml"))
             except Exception as e:  # network/transient: don't fail the check on it
                 res.append(CheckResult(f"ch:{login}", True, f"could not verify channel ({e})"))
+    return res
+
+
+AV_RANGE = ((18,), (19,))  # requirements.txt: av>=18,<19 (faster-whisper 1.2.1 breaks on av 19)
+
+
+def _version(pkg: str) -> str | None:
+    from importlib.metadata import PackageNotFoundError, version
+
+    try:
+        return version(pkg)
+    except PackageNotFoundError:
+        return None
+
+
+def check_av_version(av_version: str | None) -> CheckResult:
+    if av_version is None:
+        return CheckResult("pyav", False, "av (PyAV) not installed")
+    major = tuple(int(x) for x in av_version.split(".")[:1] if x.isdigit())
+    ok = AV_RANGE[0] <= major < AV_RANGE[1]
+    return CheckResult("pyav", ok, f"av {av_version}" + ("" if ok else " (need >=18,<19: pip install 'av>=18,<19')"))
+
+
+def check_whisper(cfg: AppConfig, engine: str = "faster_whisper", seconds: float = 2.0) -> list[CheckResult]:
+    """Smoke test: transcribe 2 s of generated audio through the real worker path (subprocess job)."""
+    import tempfile
+    import time
+
+    from .. import media
+    from ..transcribe import SubprocessWhisperTranscriber, transcribe_media
+
+    res = [check_av_version(_version("av"))]
+    versions = f"faster-whisper {_version('faster-whisper')}, ctranslate2 {_version('ctranslate2')}"
+    with tempfile.TemporaryDirectory(prefix="clipper-whisper-check-") as td:
+        src = Path(td) / "tone.wav"
+        try:
+            media.run([media.FFMPEG, "-nostdin", "-loglevel", "error", "-y", "-f", "lavfi", "-i",
+                       f"sine=frequency=440:duration={seconds}", "-ac", "1", "-ar", "16000", str(src)], timeout=60)
+            tr = SubprocessWhisperTranscriber(cfg.transcribe, download_root=str(cfg.data_dir / "models"), engine=engine)
+            t0 = time.monotonic()
+            segs = transcribe_media(tr, src, workdir=td, chunk_s=cfg.transcribe.chunk_s)
+            took = time.monotonic() - t0
+        except Exception as e:
+            msg = str(e).strip().splitlines()[-1] if str(e).strip() else repr(e)
+            res.append(CheckResult("whisper", False, f"{cfg.transcribe.model} smoke test FAILED: {msg[:300]} ({versions})"))
+            return res
+    peak = f", peak {tr.last_peak_mb:.0f} MB" if tr.last_peak_mb else ""
+    res.append(CheckResult("whisper", True, f"{cfg.transcribe.model} {cfg.transcribe.compute_type}: transcribed {seconds:.0f} s "
+                                            f"test tone in {took:.1f}s ({len(segs)} segment(s){peak}; {versions})"))
     return res
 
 

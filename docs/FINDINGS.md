@@ -342,3 +342,20 @@ stage and warns above 1.4 GiB.
   * Instagram: error 100 / "does not exist".
   * Either way the post is marked `removed_at`, excluded from scoring and further collection, and you get one alert.
 * **TikTok** posts are manual, so they're counted as **untracked** in reports and get no score.
+
+## 11. faster-whisper vs PyAV 19 (2026-11-02)
+
+* **Reproduced:** faster-whisper 1.2.1's `decode_audio()` calls `av.open(..., metadata_errors="ignore")`. PyAV 19.0.2
+  no longer accepts that keyword, so every transcription fails with
+  `TypeError: open() got an unexpected keyword argument 'metadata_errors'`. With av 18.1.0 the same call decodes
+  (checked in the sandbox: a 2 s, 16 kHz wav decodes to 32,000 float32 samples).
+* **ARM64:** PyPI has `av-18.1.0-cp311-abi3-manylinux_2_28_aarch64.whl`. It's abi3, so it covers Python 3.12, and
+  manylinux_2_28 needs glibc ≥ 2.28, which Ubuntu 24.04 (2.39) has. There's no compiler step.
+* **Fixes:**
+  1. `requirements.txt` pins **`av>=18,<19`**.
+  2. Belt and braces: clipper always hands faster-whisper the 16 kHz mono 16-bit wav it extracted with ffmpeg as a
+     **numpy array** (read with the stdlib `wave` module), so `av.open` is never called on our path and a future
+     PyAV API change can't break transcription. Any other format still goes through faster-whisper's own decoder.
+  3. `python -m clipper check` reports the installed av version against the pin. It also runs a **whisper smoke
+     test**: 2 s of generated tone through the real worker path (the subprocess whisper job). A tone produces no
+     words; the test checks that model load, decode and inference complete.

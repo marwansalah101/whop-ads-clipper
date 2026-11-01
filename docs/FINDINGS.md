@@ -399,6 +399,13 @@ stage and warns above 1.4 GiB.
 * **Face detection:** OpenCV 5 (installed via scenedetect) **no longer ships the Haar cascades**. The built-in
   `cv2.FaceDetectorYN` (YuNet) needs a ~230 kB ONNX model, which `install.sh` downloads to `data/models/`.
   Without it, reaction zooms are centred. Runs on one frame per reaction segment, under the heavy-job lock.
+  * The model lives in Git LFS: `raw.githubusercontent.com` returns a 131-byte **pointer file**, which OpenCV
+    rejects ("Failed to parse ONNX model"). `install.sh` downloads from `media.githubusercontent.com` and checks
+    the sha256 from the pointer; `faces.model_path` ignores files under 10 kB. Verified with OpenCV 5.0.0.
+* **Live windows stay −40 s/+20 s.** A 3-min live window would triple per-spike whisper time and disk on the 2 GB box;
+  60 s already holds setup → payoff for chat spikes. Raise `live.pre_s` if streams need longer setups.
+* **`captions: off` in YAML is the boolean `false`**, so the config accepts booleans (`off`/`false` → off,
+  `on`/`true` → words).
 * **Cost of the new encode on t4g.small:**
   * crf 18 / preset medium is about 2–3× slower than veryfast, roughly 2–3 min for a 25 s 1080×1920 clip.
   * Lookahead adds about 100–200 MB, still under the worker's 1400M.
@@ -426,5 +433,6 @@ stage and warns above 1.4 GiB.
     Default 1, so style variants of one moment no longer stack up.
   * Story total length = 15–25 s intersected with the campaign's min/max. If they don't intersect, the campaign
     wins.
-  * "Never invent names": a Title-case word in the headline that isn't the first word must appear in
-    `campaign.people`, in the transcript, or in a small common-word allowlist.
+  * "Never invent names": every Title-case word in the headline (including the first, where names usually sit)
+    must appear in `campaign.people`, in the transcript, the streamer's channel name (live), or a small common-word
+    allowlist. Quote headlines are exempt (they repeat what was said).

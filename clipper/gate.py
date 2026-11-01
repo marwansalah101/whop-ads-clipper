@@ -12,6 +12,7 @@ from .config import AppConfig, Campaign
 from .db import Database, loads
 from .ranges import range_duplicate
 from .select.base import contains_banned
+from .story import segments_from_json
 
 log = logging.getLogger(__name__)
 
@@ -64,8 +65,11 @@ def find_duplicate(db: Database, cfg: AppConfig, clip: dict) -> Optional[str]:
 def gate_clip(db: Database, cfg: AppConfig, clip: dict, camp: Campaign,
               silence_fn: Callable[..., float] = media.silence_ratio) -> GateResult:
     r = camp.rules
-    dur = clip["end"] - clip["start"]
-    if dur < r.min_s - 0.05 or dur > r.max_s + 0.05:
+    segs = segments_from_json(clip.get("segments_json"))
+    pieces = [(s.start, s.length) for s in segs] or [(clip["start"], clip["end"] - clip["start"])]
+    dur = sum(length for _, length in pieces)  # story clips: the segment total, not first start..last end
+    tol = 0.3 if segs else 0.05
+    if dur < r.min_s - tol or dur > r.max_s + tol:
         return GateResult(False, f"length {dur:.1f}s outside {r.min_s}-{r.max_s}s")
     hashtags = loads(clip["hashtags_json"], [])
     text_blob = " ".join([clip["transcript_text"] or "", clip["hook"], clip["caption"], " ".join(hashtags)])
@@ -82,7 +86,8 @@ def gate_clip(db: Database, cfg: AppConfig, clip: dict, camp: Campaign,
     if camp.source_mode == "live_twitch" and clip["word_count"] < cfg.gate.min_words_live:
         return GateResult(False, f"only {clip['word_count']} words (< {cfg.gate.min_words_live})")
     try:
-        ratio = silence_fn(clip["media_path"], clip["start"], dur, noise_db=cfg.gate.silence_noise_db)
+        ratio = sum(silence_fn(clip["media_path"], st, length, noise_db=cfg.gate.silence_noise_db) * length
+                    for st, length in pieces) / max(dur, 1e-6)
     except media.MediaError as e:
         return GateResult(False, f"silence check failed: {e}")
     if ratio > cfg.gate.max_silence_ratio:

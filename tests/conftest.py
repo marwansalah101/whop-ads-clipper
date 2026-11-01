@@ -66,7 +66,7 @@ class FakeTranscriber:
 
 BASE_CFG = {
     "llm": {"provider": "heuristic", "batch_interval_min": 30},
-    "render": {"preset": "ultrafast", "crf": 30, "timeout_s": 300},
+    "render": {"preset": "ultrafast", "crf": 30, "timeout_s": 300, "story_preset": "ultrafast", "story_crf": 30},
     "campaigns": [],
 }
 

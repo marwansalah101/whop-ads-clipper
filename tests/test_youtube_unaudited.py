@@ -175,4 +175,4 @@ def test_migration_adds_public_at(tmp_path):
     assert "removed_at" in cols
     mcols = {r["name"] for r in db.all("PRAGMA table_info(metrics)")}
     assert {"age_hours", "data_json"} <= mcols
-    assert db.scalar("SELECT value FROM meta WHERE key='schema_version'") == "4"
+    assert db.scalar("SELECT value FROM meta WHERE key='schema_version'") == "5"

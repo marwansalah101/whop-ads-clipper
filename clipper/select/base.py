@@ -10,8 +10,11 @@ from typing import Optional
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from ..errors import SelectionError
+from ..headline import ALLOWED_EMOJI, headline_problems
+from ..story import ROLES, StorySegment, story_range, validate_segments
 
 HOOK_MAX_WORDS = 8
+STORY_STYLE = "story"
 
 
 @dataclass
@@ -27,6 +30,12 @@ class CandidateInfo:
     transcript: str  # timestamped text, media-relative
     streamer: Optional[str] = None
     signals: dict = field(default_factory=dict)
+    intensity: str = ""      # story candidates: 0-9 per second of chat/audio intensity from win_start
+    segments: list = field(default_factory=list)  # transcript Segments (media-relative) for heuristics/refinement
+
+    @property
+    def is_story(self) -> bool:
+        return self.edit_style == STORY_STYLE
 
 
 @dataclass
@@ -40,6 +49,17 @@ class CampaignBrief:
     remaining_today: int
     extra_hashtags: list[str] = field(default_factory=list)
     preferred_len: Optional[float] = None  # learned target length (already clamped to min_s..max_s)
+    people: list[str] = field(default_factory=list)  # real names allowed in headlines
+    headline_max_chars: int = 26
+    headline_max_lines: int = 3
+
+
+class SegmentOut(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    start: float
+    end: float
+    role: str
 
 
 class Decision(BaseModel):
@@ -49,9 +69,14 @@ class Decision(BaseModel):
     keep: bool
     start: Optional[float] = None
     end: Optional[float] = None
-    hook: str = ""
+    hook: str = ""           # story candidates: the on-screen headline
     caption: str = ""
     hashtags: list[str] = Field(default_factory=list)
+    segments: list[SegmentOut] = Field(default_factory=list)
+    ref_id: str = ""
+
+    def story_segments(self) -> list[StorySegment]:
+        return [StorySegment(round(x.start, 3), round(x.end, 3), x.role) for x in self.segments]
 
 
 class BatchOutput(BaseModel):
@@ -70,7 +95,7 @@ OUTPUT_SCHEMA: dict = {
             "items": {
                 "type": "object",
                 "additionalProperties": False,
-                "required": ["candidate_id", "keep", "start", "end", "hook", "caption", "hashtags"],
+                "required": ["candidate_id", "keep", "start", "end", "hook", "caption", "hashtags", "segments", "ref_id"],
                 "properties": {
                     "candidate_id": {"type": "integer"},
                     "keep": {"type": "boolean"},
@@ -79,6 +104,20 @@ OUTPUT_SCHEMA: dict = {
                     "hook": {"type": "string"},
                     "caption": {"type": "string"},
                     "hashtags": {"type": "array", "items": {"type": "string"}},
+                    "segments": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "additionalProperties": False,
+                            "required": ["start", "end", "role"],
+                            "properties": {
+                                "start": {"type": "number"},
+                                "end": {"type": "number"},
+                                "role": {"type": "string", "enum": list(ROLES)},
+                            },
+                        },
+                    },
+                    "ref_id": {"type": "string"},
                 },
             },
         }
@@ -102,18 +141,37 @@ if kept, choose the exact clip range and write the copy.
 Rules (violations make the whole answer invalid):
 - Output ONLY one JSON object: {"decisions": [...]} with one decision per candidate_id given. No prose.
 - start/end are seconds on the candidate's media timeline and must lie inside its [window_start, window_end].
-- end - start must be within the campaign's [min_s, max_s]. Start on a clean sentence/beat; end right after the payoff.
+- end - start must be within the campaign's [min_s, max_s] (story candidates: the segment total instead). Start on a clean sentence/beat; end right after the payoff.
 - hook: American English, punchy, at most 8 words, no hashtags, no emojis, no ALL-CAPS sentences, no false claims.
 - caption: 1-2 short sentences in American English. Include every campaign required_text string verbatim. No hashtags in the caption.
 - hashtags: 3-8 tags starting with '#', MUST include every campaign required_tags entry exactly.
 - Never use any campaign banned_words anywhere.
 - Keep at most remaining_today candidates per campaign; prefer the strongest, most self-contained moments.
 - For dropped candidates set keep=false, start=null, end=null, hook="", caption="", hashtags=[].
-- edit_style is fixed per candidate; write the hook to fit it (wait_for_it: build anticipation; text_theory: a short theory/question shown on screen; punch_in/slowmo_detail: point at the detail)."""
+- edit_style is fixed per candidate; write the hook to fit it (wait_for_it: build anticipation; text_theory: a short theory/question shown on screen; punch_in/slowmo_detail: point at the detail).
+- For candidates whose edit_style is not "story": segments=[] and ref_id=""."""
+
+STORY_INSTRUCTIONS = """STORY CANDIDATES (edit_style "story"): cut a short story out of a moment window of up to 3 minutes.
+- segments: 2-6 pieces [{start, end, role}] in source order, no overlap, each at least 1.2 s, all inside the window.
+  Tell setup -> escalation -> payoff; cut dead air and filler between pieces; END on the payoff (punchline/reaction).
+  role is one of setup, escalation, action, reaction, payoff, reveal: "reaction" = a face/streamer reacting (zoomed in),
+  "action" = what happened on screen, at most one final "reveal" (zoomed out) if it helps.
+  The sum of segment lengths must be inside the candidate's story_length_s. Set start = first segment start and
+  end = last segment end.
+- intensity: chat/audio intensity per second from window_start (0 calm .. 9 peak). Transcript lines start with [seconds].
+- hook is the on-screen HEADLINE shown for the whole clip (the 8-word hook limit does not apply):
+  who + what + optional twist, 6-16 words, plain American English, must fit 3 short lines (~26 characters each).
+  Real names ONLY from the campaign's people list or as spoken in the transcript; otherwise "this streamer", "he", "she".
+  End with 1-2 emojis from: """ + " ".join(ALLOWED_EMOJI) + """ and no other emojis anywhere.
+  At most one ALL-CAPS word. A quote of what was said is allowed: "short quote" + emoji.
+  No vague hooks ("wait for it", "you won't believe", "this is crazy", "nobody expected"), no claims the clip doesn't show.
+  The headline must describe exactly what the chosen segments show.
+- ref_id: id of the style reference you followed, or "" if none was given."""
 
 
 def _fmt_rules(b: CampaignBrief) -> dict:
-    return {
+    extra = {"people": b.people} if b.people else {}
+    return {**extra,
         "campaign": b.name,
         "min_s": b.min_s,
         "max_s": b.max_s,
@@ -126,8 +184,14 @@ def _fmt_rules(b: CampaignBrief) -> dict:
 
 
 def build_prompt(cands: list[CandidateInfo], briefs: dict[str, CampaignBrief], error_feedback: Optional[str] = None,
-                 transcript_chars: int = 1500, winners: Optional[list[dict]] = None, losers: Optional[list[dict]] = None) -> str:
-    parts = [SYSTEM_INSTRUCTIONS, "", "CAMPAIGNS:", json.dumps([_fmt_rules(b) for b in briefs.values()], indent=1)]
+                 transcript_chars: int = 1500, winners: Optional[list[dict]] = None, losers: Optional[list[dict]] = None,
+                 story_chars: int = 4000, style_context: Optional[str] = None) -> str:
+    parts = [SYSTEM_INSTRUCTIONS]
+    if any(c.is_story for c in cands):
+        parts += ["", STORY_INSTRUCTIONS]
+        if style_context:
+            parts += ["", style_context]
+    parts += ["", "CAMPAIGNS:", json.dumps([_fmt_rules(b) for b in briefs.values()], indent=1, ensure_ascii=False)]
     if winners:
         parts += ["", "WHAT PERFORMED BEST on our accounts (learn the pattern, never copy text; campaign rules above still apply):",
                   json.dumps(winners, ensure_ascii=False, indent=1)]
@@ -137,7 +201,7 @@ def build_prompt(cands: list[CandidateInfo], briefs: dict[str, CampaignBrief], e
         parts += ["", "When a campaign has preferred_length_s, aim for about that length (it must still be within min_s..max_s)."]
     parts += ["", "CANDIDATES:"]
     for c in cands:
-        parts.append(json.dumps({
+        item = {
             "candidate_id": c.id,
             "campaign": c.campaign,
             "source": c.source_mode + (f" (streamer {c.streamer})" if c.streamer else ""),
@@ -146,8 +210,14 @@ def build_prompt(cands: list[CandidateInfo], briefs: dict[str, CampaignBrief], e
             "window_end": round(c.win_end, 2),
             "peak_at": None if c.peak_t is None else round(c.peak_t, 2),
             "signal_score": round(c.score, 3),
-            "transcript": c.transcript[:transcript_chars],
-        }, ensure_ascii=False))
+        }
+        if c.is_story:
+            b = briefs[c.campaign]
+            item["story_length_s"] = list(story_range(b.min_s, b.max_s))
+            if c.intensity:
+                item["intensity"] = c.intensity
+        item["transcript"] = c.transcript[:story_chars if c.is_story else transcript_chars]
+        parts.append(json.dumps(item, ensure_ascii=False))
     if error_feedback:
         parts += ["", "YOUR PREVIOUS ANSWER WAS REJECTED: " + error_feedback, "Fix every problem and answer again with the full JSON."]
     return "\n".join(parts)
@@ -192,66 +262,102 @@ def contains_banned(text: str, banned: list[str]) -> Optional[str]:
     return None
 
 
-def validate_decisions(out: BatchOutput, cands: list[CandidateInfo], briefs: dict[str, CampaignBrief]) -> list[Decision]:
-    """Validate and normalise. Raises SelectionError listing every problem."""
-    by_id = {c.id: c for c in cands}
+def _plain(transcript: str) -> str:
+    return " ".join(re.sub(r"\[\d+(?:\.\d+)?\]\s*", "", transcript).split())
+
+
+def check_decision(d: Decision, c: CandidateInfo, b: CampaignBrief) -> tuple[Optional[Decision], list[str]]:
+    """Validate one kept decision. Returns (normalised decision, problems)."""
+    p = f"candidate {d.candidate_id}:"
     problems: list[str] = []
-    seen: set[int] = set()
-    result: list[Decision] = []
-    for d in out.decisions:
-        c = by_id.get(d.candidate_id)
-        if c is None:
-            problems.append(f"unknown candidate_id {d.candidate_id}")
-            continue
-        if d.candidate_id in seen:
-            problems.append(f"duplicate decision for candidate {d.candidate_id}")
-            continue
-        seen.add(d.candidate_id)
-        if not d.keep:
-            result.append(Decision(candidate_id=d.candidate_id, keep=False))
-            continue
-        b = briefs[c.campaign]
-        p = f"candidate {d.candidate_id}:"
-        if d.start is None or d.end is None:
-            problems.append(f"{p} kept but start/end missing")
-            continue
+    segments: list[SegmentOut] = []
+    if c.is_story:
+        segs = d.story_segments()
+        problems += [f"{p} {x}" for x in validate_segments(segs, c.win_start, c.win_end, b.min_s, b.max_s)]
+        if segs:
+            d = d.model_copy(update={"start": segs[0].start, "end": segs[-1].end})
+            segments = [SegmentOut(start=s.start, end=s.end, role=s.role) for s in segs]
+    if d.start is None or d.end is None:
+        return None, problems + [f"{p} kept but start/end missing"]
+    if not c.is_story:
         if d.start < c.win_start - 0.05 or d.end > c.win_end + 0.05 or d.end <= d.start:
             problems.append(f"{p} range {d.start}-{d.end} outside window {c.win_start:.2f}-{c.win_end:.2f}")
         dur = d.end - d.start
         if dur < b.min_s - 0.05 or dur > b.max_s + 0.05:
             problems.append(f"{p} length {dur:.1f}s outside {b.min_s}-{b.max_s}s")
-        hook = " ".join(d.hook.split())
-        if not hook:
-            problems.append(f"{p} empty hook")
-        elif len(hook.split()) > HOOK_MAX_WORDS:
-            problems.append(f"{p} hook has {len(hook.split())} words (max {HOOK_MAX_WORDS})")
-        caption = d.caption.strip()
-        if not caption:
-            problems.append(f"{p} empty caption")
-        for rt in b.required_text:
-            if rt.lower() not in caption.lower():
-                problems.append(f"{p} caption missing required text {rt!r}")
-        tags = []
-        for t in d.hashtags:
-            nt = norm_tag(t)
-            if nt and nt.lower() not in {x.lower() for x in tags}:
-                tags.append(nt)
-        lower_tags = {t.lower() for t in tags}
-        for rt in b.required_tags:
-            if rt.lower() not in lower_tags:
-                problems.append(f"{p} hashtags missing required tag {rt}")
-        bad = contains_banned(" ".join([hook, caption, " ".join(tags)]), b.banned_words)
-        if bad:
-            problems.append(f"{p} uses banned word {bad!r}")
-        result.append(Decision(candidate_id=d.candidate_id, keep=True,
-                               start=round(max(d.start, c.win_start), 2), end=round(min(d.end, c.win_end), 2),
-                               hook=hook, caption=caption, hashtags=tags))
-    if problems:
-        raise SelectionError("; ".join(problems[:20]))
-    # candidates the model forgot are dropped (not an error)
+    hook = " ".join(d.hook.split())
+    if not hook:
+        problems.append(f"{p} empty {'headline' if c.is_story else 'hook'}")
+    elif c.is_story:
+        people = list(b.people) + ([c.streamer] if c.streamer else [])
+        problems += [f"{p} headline {x}" for x in headline_problems(hook, people, _plain(c.transcript),
+                                                                     b.headline_max_chars, b.headline_max_lines)]
+    elif len(hook.split()) > HOOK_MAX_WORDS:
+        problems.append(f"{p} hook has {len(hook.split())} words (max {HOOK_MAX_WORDS})")
+    caption = d.caption.strip()
+    if not caption:
+        problems.append(f"{p} empty caption")
+    for rt in b.required_text:
+        if rt.lower() not in caption.lower():
+            problems.append(f"{p} caption missing required text {rt!r}")
+    tags: list[str] = []
+    for t in d.hashtags:
+        nt = norm_tag(t)
+        if nt and nt.lower() not in {x.lower() for x in tags}:
+            tags.append(nt)
+    lower_tags = {t.lower() for t in tags}
+    for rt in b.required_tags:
+        if rt.lower() not in lower_tags:
+            problems.append(f"{p} hashtags missing required tag {rt}")
+    bad = contains_banned(" ".join([hook, caption, " ".join(tags)]), b.banned_words)
+    if bad:
+        problems.append(f"{p} uses banned word {bad!r}")
+    return Decision(candidate_id=d.candidate_id, keep=True,
+                    start=round(max(d.start, c.win_start), 2), end=round(min(d.end, c.win_end), 2),
+                    hook=hook, caption=caption, hashtags=tags, segments=segments,
+                    ref_id=(d.ref_id or "").strip()[:64]), problems
+
+
+def validate_partial(out: BatchOutput, cands: list[CandidateInfo], briefs: dict[str, CampaignBrief]
+                     ) -> tuple[list[Decision], dict[int, list[str]], list[str]]:
+    """Per-candidate validation: (valid decisions, problems by candidate id, batch-level problems).
+
+    Valid decisions include keep=False ones; candidates the model forgot are dropped (not an error).
+    """
+    by_id = {c.id: c for c in cands}
+    batch_problems: list[str] = []
+    failed: dict[int, list[str]] = {}
+    seen: set[int] = set()
+    result: list[Decision] = []
+    for d in out.decisions:
+        c = by_id.get(d.candidate_id)
+        if c is None:
+            batch_problems.append(f"unknown candidate_id {d.candidate_id}")
+            continue
+        if d.candidate_id in seen:
+            batch_problems.append(f"duplicate decision for candidate {d.candidate_id}")
+            continue
+        seen.add(d.candidate_id)
+        if not d.keep:
+            result.append(Decision(candidate_id=d.candidate_id, keep=False))
+            continue
+        nd, probs = check_decision(d, c, briefs[c.campaign])
+        if probs or nd is None:
+            failed[d.candidate_id] = probs
+        else:
+            result.append(nd)
     for c in cands:
         if c.id not in seen:
             result.append(Decision(candidate_id=c.id, keep=False))
+    return result, failed, batch_problems
+
+
+def validate_decisions(out: BatchOutput, cands: list[CandidateInfo], briefs: dict[str, CampaignBrief]) -> list[Decision]:
+    """Validate and normalise the whole batch. Raises SelectionError listing every problem."""
+    result, failed, batch_problems = validate_partial(out, cands, briefs)
+    problems = batch_problems + [x for probs in failed.values() for x in probs]
+    if problems:
+        raise SelectionError("; ".join(problems[:20]))
     return enforce_quota(result, cands, briefs)
 
 

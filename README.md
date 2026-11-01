@@ -150,7 +150,9 @@ Campaign fields:
 | `rules.banned_words` | rejected anywhere (transcript, hook, caption, tags) |
 | `rules.keep_original_audio` | `true`: audio is untouched (no loudnorm, no slow-mo) |
 | `facecam_crop`, `content_crop` | fractions `{x, y, w, h}` of the source frame. With a facecam crop, live clips use the split layout (facecam top, gameplay bottom) |
-| `layout` | `auto` / `split` / `center_crop` / `blur_fit` |
+| `layout` | `auto` (= `headline`, the story style) / `split` / `center_crop` / `blur_fit` |
+| `captions` | `off` (default) or `words`: 2–4 word cards in the lower third, transcribed from the finished clip |
+| `people` | real names headlines may use (e.g. `["Marlon", "Lacy"]`). Names are never invented |
 | `max_clips_per_day` | clips produced per campaign per day (owner time zone) |
 | `max_variants` | file mode: total distinct variants per source (default 12) |
 | `submit_window_sensitive` | post only while you are awake (Cairo 09:00–01:00), so you can submit quickly |
@@ -559,9 +561,30 @@ Some campaigns require you to submit a post on Whop **within 30 minutes of it go
 6. The window from −40 s to +20 s is copied out right away.
 7. Windows that ad breaks or reconnects cut below 80 % are dropped.
 
+**Story editing** (layout `auto`/`headline`, the default)
+
+1. File sources: the strongest moments at least 60 s apart, each a window of up to 3 min. Live: the captured window.
+   Each candidate carries a per-second chat/audio intensity string.
+2. The selector (codex) gets the timestamped transcript and the intensity, and returns 2–6 segments
+   `[{start, end, role}]` (setup → escalation → payoff), a headline and the `ref_id` of the style it followed.
+   * Segments must be in source order, not overlap, be at least 1.2 s each, and total 15–25 s (campaign min/max wins).
+   * Headline: who + what + optional twist, 6–16 words, names only from `people`, 1–2 of 💀 😭 🙏 😂 🔥 😳 ❤️‍🩹 at
+     the end, at most one CAPS word, quotes allowed, no vague hooks.
+   * A candidate that breaks a rule is regenerated once with its problems listed; if it still fails it is dropped.
+   * Without an LLM, the heuristic keeps the speech around the peak (dead air cut) and uses a quote headline.
+3. Cuts are refined: silence at segment edges is trimmed (energy VAD) and cuts snap to word boundaries ±80 ms.
+4. `reaction` segments are zoomed 1.25–1.4× (centred on a face when the YuNet model finds one), a final `reveal` is
+   0.85×, everything else 1.0. The clip ends on the payoff.
+
 **Render** (ffmpeg, 1080×1920, `-threads 2`, one at a time)
 
-* Layout is split (facecam top, gameplay bottom), center crop, or a blurred-background fit.
+* **Headline style:** blurred, 15 % darker fill; the video full width (16:9 → 1080×608) centred at 52 % height; the
+  headline as white rounded boxes with black TikTok Sans SemiBold text (and colour emoji), its bottom 20 px over the
+  top of the video, shown for the whole clip. Hard cuts with a 2-frame audio crossfade. libx264 CRF 18 medium high
+  profile, AAC 192k, fps ≤ 60.
+* **Captions** (`captions: words`): the finished clip's audio is transcribed again (small.en, word timestamps, VAD)
+  and shown as 2–4 word cards. Source-chunk timestamps are never reused, so captions can't drift.
+* Older layouts: split (facecam top, gameplay bottom), center crop, or a blurred-background fit.
 * The hook is shown for the first 3 s. Word-by-word captions with highlighting are burned in from the whisper word timestamps.
 * Audio goes through loudnorm to −14 LUFS unless `keep_original_audio` is set.
 * The bitrate is capped so files fit Telegram's 50 MB.
@@ -572,6 +595,17 @@ Some campaigns require you to submit a post on Whop **within 30 minutes of it go
 * Dedupe against all your own clips:
   * transcript similarity > 0.8, or
   * an overlapping source range with the same edit style. That means a start less than 5 s apart, or more than 75 % overlap.
+
+### Rebuilding clips in the new style
+
+```bash
+python -m clipper rerender --campaign <name> --dry-run   # list what would change
+python -m clipper rerender --campaign <name>             # regenerate segments + headline, worker re-renders
+```
+
+Only clips that were never posted are rebuilt: a clip with any post publishing, published, pending public or handed
+off is never touched, so nothing is posted twice. Unposted queue entries are removed and re-created after the new
+render. `--all` also rebuilds clips that are already in the headline style.
 
 ### Operations notes
 

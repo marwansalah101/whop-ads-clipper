@@ -35,6 +35,7 @@ llm:
   chain: [codex_exec, heuristic]
   batch_interval_min: 30
   max_batch: 40
+  max_story_batch: 12            # story candidates per selector call (each carries ~4k chars of transcript)
   codex:
     binary: codex
     model: null                  # null = codex default for your ChatGPT plan
@@ -57,6 +58,19 @@ render:
   max_file_mb: 45                # keeps TikTok handoff under Telegram's 50 MB bot limit
   facecam_ratio: 0.4             # live split layout: top share for facecam
   hook_seconds: 3
+  # "headline" style (layout auto/headline): blurred fill + full-width video + headline boxes
+  headline_font: null            # default: TikTok Sans SemiBold (install.sh), else Inter SemiBold
+  emoji_font: null               # default: Noto Color Emoji
+  headline_size: 52
+  headline_max_chars: 26         # per line, max 3 balanced lines
+  fg_center: 0.52                # foreground centre as a fraction of the height
+  bg_blur_sigma: 40
+  bg_darken: 0.15
+  story_crf: 18                  # libx264 high profile, preset medium, AAC 192k, fps <= 60
+  story_preset: medium
+  reaction_zoom: 1.3             # role=reaction segments (1.25-1.4), centred on a face when one is found
+  reveal_zoom: 0.85              # optional final reveal segment
+  captions_model: small.en       # captions: words re-transcribes the FINAL clip with this model
 
 gate:
   max_silence_ratio: 0.5
@@ -151,7 +165,9 @@ campaigns:
       required_text: []
       banned_words: []
       keep_original_audio: true
-    layout: blur_fit             # auto | blur_fit | center_crop | split
+    layout: auto                 # auto = headline (story edit + headline box) | blur_fit | center_crop | split
+    captions: off                # off | words (2-4 word cards, lower third, from the final clip's audio)
+    people: []                   # real names the headline may use, e.g. ["Marlon", "Lacy"]; never invented
     max_clips_per_day: 4
     max_variants: 12
     submit_window_sensitive: false

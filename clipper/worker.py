@@ -23,9 +23,11 @@ from .progress import Progress
 from .config import AppConfig, Campaign, ConfigManager
 from .db import Database, dumps, loads
 from .detect.scenes import detect_cuts
-from .detect.variants import generate_variants
+from .detect.variants import generate_variants, story_moments
 from .gate import gate_clip
 from .render import RenderJob, render
+from .story import StorySegment, segments_from_json as story_from_json
+from .story_render import StoryRenderJob, render_story
 from .select.runner import ProviderFactory, make_providers, run_selection
 from .heavy import configure as configure_heavy_lock
 from .heavy import heavy_job
@@ -44,7 +46,8 @@ class Worker:
     def __init__(self, cfgm: ConfigManager, db: Database, transcriber: Optional[Transcriber] = None,
                  provider_factory: ProviderFactory = make_providers, downloader: Optional[Downloader] = None,
                  render_fn: Callable = render, silence_fn: Callable = media.silence_ratio,
-                 scene_fn: Callable = detect_cuts):
+                 scene_fn: Callable = detect_cuts, story_render_fn: Callable = render_story,
+                 face_fn: Optional[Callable] = None, caption_transcriber: Optional[Transcriber] = None):
         self.cfgm = cfgm
         self.db = db
         cfg = cfgm.get()
@@ -53,6 +56,9 @@ class Worker:
         self.provider_factory = provider_factory
         self.downloader = downloader or default_downloader()
         self.render_fn = render_fn
+        self.story_render_fn = story_render_fn
+        self.face_fn = face_fn
+        self._caption_transcriber = caption_transcriber
         self.silence_fn = silence_fn
         self.scene_fn = scene_fn
         self._cfg_version = -1
@@ -172,19 +178,23 @@ class Worker:
         cand = self.db.one("SELECT * FROM candidates WHERE id = ?", (clip["candidate_id"],))
         segs = segments_from_json(cand["transcript_json"]) if cand else []
         out = self.cfg.data_dir / "renders" / slug(camp.name) / f"clip{clip['id']}.mp4"
-        job = RenderJob(
-            media_path=clip["media_path"], start=clip["start"], end=clip["end"], out_path=str(out),
-            layout=camp.effective_layout(), edit_style=clip["edit_style"], hook=clip["hook"],
-            words=words_in_range(segs, clip["start"], clip["end"]),
-            peak_t=cand["peak_t"] if cand else None,
-            facecam_crop=camp.facecam_crop, content_crop=camp.content_crop,
-            keep_original_audio=camp.rules.keep_original_audio,
-            has_audio=media.has_audio(clip["media_path"]),
-        )
+        layout = camp.effective_layout()
         self.db.update("clips", clip["id"], status="rendering", render_attempts=clip["render_attempts"] + 1)
         self.progress.set("render", 0, f"clip {clip['id']} ({camp.name})")
         try:
-            self._render(job)
+            if layout == "headline":
+                self._render_story(clip, camp, out)
+            else:
+                job = RenderJob(
+                    media_path=clip["media_path"], start=clip["start"], end=clip["end"], out_path=str(out),
+                    layout=layout, edit_style=clip["edit_style"], hook=clip["hook"],
+                    words=words_in_range(segs, clip["start"], clip["end"]),
+                    peak_t=cand["peak_t"] if cand else None,
+                    facecam_crop=camp.facecam_crop, content_crop=camp.content_crop,
+                    keep_original_audio=camp.rules.keep_original_audio,
+                    has_audio=media.has_audio(clip["media_path"]),
+                )
+                self._render(job)
         except proc.Interrupted:
             self.db.update("clips", clip["id"], status="approved", render_attempts=clip["render_attempts"])
             raise
@@ -199,7 +209,8 @@ class Worker:
                       self.cfg.ops.alert_cooldown_h)
             return True
         with self.db.tx():
-            self.db.update("clips", clip["id"], status="rendered", render_path=str(out), rendered_at=time.time())
+            self.db.update("clips", clip["id"], status="rendered", render_path=str(out), rendered_at=time.time(),
+                           render_style=layout)
             for platform in camp.allowed_platforms:
                 if self.cfg.platforms.enabled(platform):
                     self.db.execute(
@@ -208,6 +219,43 @@ class Worker:
                     )
         log.info("clip %d rendered -> %s", clip["id"], out)
         return True
+
+    def story_segments(self, clip: dict) -> list[StorySegment]:
+        segs = story_from_json(clip.get("segments_json"))
+        return segs or [StorySegment(clip["start"], clip["end"], "action")]  # clips selected before story editing
+
+    def caption_transcriber(self) -> Transcriber:
+        """Word captions come from transcribing the FINAL clip audio with a better model (small.en)."""
+        if self._caption_transcriber is None:
+            tc = self.cfg.transcribe.model_copy(update={"model": self.cfg.render.captions_model, "vad_filter": True})
+            self._caption_transcriber = make_transcriber(tc, download_root=str(self.cfg.data_dir / "models"))
+        return self._caption_transcriber
+
+    def _render_story(self, clip: dict, camp: Campaign, out: Path) -> None:
+        cfg = self.cfg
+        info = media.probe(clip["media_path"])
+        segs = self.story_segments(clip)
+        reactions = [s for s in segs if s.role == "reaction" and s.zoom > 1.0]
+        if reactions:
+            from . import faces
+
+            model = faces.model_path(cfg.data_dir, cfg.render.face_model)
+            find = self.face_fn or (lambda path, t: faces.face_center(path, t, model))
+            with heavy_job("faces"):
+                for s in reactions:
+                    c = find(clip["media_path"], (s.start + s.end) / 2)
+                    if c:
+                        s.cx, s.cy = c
+        job = StoryRenderJob(
+            media_path=clip["media_path"], segments=segs, headline=clip["hook"], out_path=str(out),
+            keep_original_audio=camp.rules.keep_original_audio, has_audio=info.has_audio,
+            src_w=info.width or 1920, src_h=info.height or 1080, src_fps=info.fps or float(cfg.render.fps),
+            captions=[] if camp.captions == "words" else None,
+            font_dirs=(cfg.data_dir / "fonts",),
+        )
+        transcriber = self.caption_transcriber() if camp.captions == "words" else None
+        self.story_render_fn(job, cfg.render, workdir=str(self.tmp_dir()), transcriber=transcriber,
+                             progress=lambda pct: self.progress.set("render", pct, self.progress.detail))
 
     def _render(self, job) -> None:
         try:
@@ -339,13 +387,20 @@ class Worker:
                 preferred_len = ad.length_target(camp.rules, context=camp.name)
         except Exception:
             log.exception("adaptation unavailable; using defaults")
-        variants = generate_variants(src["duration"], rms, RMS_HOP, cuts, segs, camp.rules, styles,
-                                     max_variants=budget + len(taken), gate=self.cfg.gate, existing=taken,
-                                     preferred_len=preferred_len)
+        if camp.effective_layout() == "headline":
+            # story candidates: one per moment (peaks >= 60 s apart), window up to 3 min
+            peaks = [loads(r["signals_json"], {}).get("moment_peak") for r in existing_live]
+            variants = story_moments(src["duration"], rms, RMS_HOP, cuts, segs, budget,
+                                     existing_peaks=[p for p in peaks if p is not None])
+        else:
+            variants = generate_variants(src["duration"], rms, RMS_HOP, cuts, segs, camp.rules, styles,
+                                         max_variants=budget + len(taken), gate=self.cfg.gate, existing=taken,
+                                         preferred_len=preferred_len)
         variants = variants[:budget]
         for v in variants:
-            w0 = max(0.0, v.start - WINDOW_SLACK_S)
-            w1 = min(src["duration"], v.end + WINDOW_SLACK_S)
+            slack = 0.0 if v.style == "story" else WINDOW_SLACK_S
+            w0 = max(0.0, v.start - slack)
+            w1 = min(src["duration"], v.end + slack)
             self.db.insert(
                 "candidates", campaign_id=src["campaign_id"], source_id=src["id"], source_key=source_key,
                 media_path=src["local_path"], media_offset=0.0, win_start=w0, win_end=w1, peak_t=v.peak,

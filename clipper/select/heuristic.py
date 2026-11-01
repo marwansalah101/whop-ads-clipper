@@ -3,7 +3,11 @@ from __future__ import annotations
 
 import re
 
-from .base import HOOK_MAX_WORDS, CampaignBrief, CandidateInfo, Decision, contains_banned, enforce_quota, norm_tag
+from ..headline import headline_problems
+from ..story import heuristic_story, quote_headline
+from ..transcribe import slice_segments
+from .base import (HOOK_MAX_WORDS, CampaignBrief, CandidateInfo, Decision, SegmentOut, contains_banned, enforce_quota,
+                   norm_tag)
 
 TEMPLATES = {
     "standard": ["You have to see this", "This moment changed everything", "Nobody saw this coming"],
@@ -77,11 +81,35 @@ def choose_range(c: CandidateInfo, b: CampaignBrief) -> tuple[float, float] | No
     return round(start, 2), round(start + length, 2)
 
 
+def story_headline(c: CandidateInfo, b: CampaignBrief, spoken: str) -> str:
+    """No-LLM headline: a short exclamatory quote from the clip, else a safe descriptive line."""
+    q = quote_headline(spoken, "😭")
+    if q and not contains_banned(q, b.banned_words) and not headline_problems(q, b.people, spoken, b.headline_max_chars,
+                                                                                b.headline_max_lines):
+        return q
+    if c.source_mode == "live_twitch":
+        return "Here is how this moment played out on stream 😳"
+    return "Here is how this whole conversation played out 😳"
+
+
+def heuristic_story_decision(c: CandidateInfo, b: CampaignBrief) -> Decision:
+    segs = heuristic_story(c.win_start, c.win_end, c.peak_t, c.segments, b.min_s, b.max_s)
+    if not segs:
+        return Decision(candidate_id=c.id, keep=False)
+    spoken = " ".join(s.text for seg in segs for s in slice_segments(c.segments, seg.start, seg.end))
+    return Decision(candidate_id=c.id, keep=True, start=segs[0].start, end=segs[-1].end,
+                    hook=story_headline(c, b, spoken), caption=make_caption(c, b), hashtags=make_hashtags(b),
+                    segments=[SegmentOut(start=s.start, end=s.end, role=s.role) for s in segs])
+
+
 def heuristic_decisions(cands: list[CandidateInfo], briefs: dict[str, CampaignBrief]) -> list[Decision]:
     ranked = sorted(cands, key=lambda c: (-c.score, c.id))
     decisions = []
     for c in ranked:
         b = briefs[c.campaign]
+        if c.is_story:
+            decisions.append(heuristic_story_decision(c, b))
+            continue
         rng = choose_range(c, b)
         if rng is None:
             decisions.append(Decision(candidate_id=c.id, keep=False))

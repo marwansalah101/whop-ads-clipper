@@ -16,7 +16,7 @@ def test_example_config_is_valid():
     assert cfg.posting.windows == ["11:00-14:00", "18:00-23:00"]
     assert {c.source_mode for c in cfg.campaigns} == {"file", "live_twitch"}
     live = cfg.campaign("example-streamer")
-    assert live.effective_layout() == "split"
+    assert live.effective_layout() == "headline"  # auto = headline style
     assert live.twitch_source.streamers == ["some_streamer"]
     trailer = cfg.campaign("example-trailer")
     assert "slowmo_detail" not in trailer.styles()  # keep_original_audio removes slow-mo

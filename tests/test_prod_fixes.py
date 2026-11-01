@@ -118,10 +118,11 @@ def test_sigterm_stops_children_quickly():
 def test_interrupted_render_is_resumable(tmp_cfg, db, video60):
     cfgm = tmp_cfg([file_campaign(video60, max_variants=1, max_clips_per_day=1)])
 
-    def stopped(job, cfg, workdir=None, progress=None):
+    def stopped(job, cfg, workdir=None, progress=None, **kw):
         raise proc.Interrupted("shutdown")
 
-    w = Worker(cfgm, db, transcriber=FakeTranscriber(), scene_fn=lambda p: [], render_fn=stopped)
+    w = Worker(cfgm, db, transcriber=FakeTranscriber(), scene_fn=lambda p: [], render_fn=stopped,
+               story_render_fn=stopped)
     with pytest.raises(proc.Interrupted):
         for _ in range(20):
             w.tick()

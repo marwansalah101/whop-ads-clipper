@@ -110,6 +110,20 @@ tracking:
   lookback_days: 30
   audience_every_days: 7
 
+analytics:                       # performance snapshots, scores, weekly report, feedback loop
+  enabled: true
+  adapt: true                    # feedback loop; activates per platform after min_posts_per_platform scored posts
+  min_posts_per_platform: 20
+  explore_rate: 0.2              # 20% of style/slot choices are random exploration
+  winner_pct: 0.2                # top/bottom 20% per platform = winner/loser
+  min_group_n: 5                 # smaller groups shown as "not enough data"
+  snapshot_every_h: 6            # first 7 days after go-live, then daily until day 30
+  daily_until_days: 30
+  report_weekday: Sun
+  report_time: "09:00"           # owner tz
+  ig_metrics: [views, reach, likes, comments, shares, saved, ig_reels_avg_watch_time]
+  youtube_analytics: true
+
 ops:
   disk_alert_pct: 85
   keep_rendered_days: 7

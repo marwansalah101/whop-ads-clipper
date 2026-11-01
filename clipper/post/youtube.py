@@ -194,3 +194,70 @@ class YouTubePublisher:
 
         end = date.today()
         return self.audience_countries((end - timedelta(days=28)).isoformat(), end.isoformat())
+
+    # full analytics snapshot (clipper.analytics.collect)
+    analytics_enabled = True
+
+    def snapshot(self, video_ids: list[str]) -> dict:
+        """Data API views/likes/comments (near real time) + Analytics shares/retention when available.
+
+        Missing or deleted/rejected videos map to ``REMOVED``.
+        """
+        from googleapiclient.errors import HttpError
+
+        from ..analytics.collect import REMOVED
+
+        out: dict = {}
+        yt = self._service()
+        for i in range(0, len(video_ids), 50):
+            chunk = video_ids[i:i + 50]
+            self._require(self.cfg.list_cost_units, "videos.list")
+            self._charge(self.cfg.list_cost_units)
+            try:
+                resp = yt.videos().list(part="statistics,status", id=",".join(chunk), maxResults=50).execute()
+            except HttpError as e:
+                raise self._classify(e) from None
+            found = {}
+            for item in resp.get("items", []):
+                st = item.get("statistics", {})
+                if item.get("status", {}).get("uploadStatus") in ("deleted", "rejected", "failed"):
+                    found[item["id"]] = REMOVED
+                    continue
+                found[item["id"]] = {"views": int(st.get("viewCount", 0)), "likes": int(st.get("likeCount", 0)),
+                                     "comments": int(st.get("commentCount", 0))}
+            for vid in chunk:
+                out[vid] = found.get(vid, REMOVED)
+        live = [v for v, m in out.items() if m != REMOVED]
+        if live and self.analytics_enabled:
+            try:
+                for vid, extra in self.video_analytics(live).items():
+                    if isinstance(out.get(vid), dict):
+                        out[vid].update(extra)
+            except Exception as e:  # Analytics lags 1-3 days or may be unavailable: Data API numbers still count
+                log.warning("youtube analytics unavailable: %s", e)
+        return out
+
+    def video_analytics(self, video_ids: list[str]) -> dict[str, dict]:
+        from datetime import date, timedelta
+
+        from googleapiclient.errors import HttpError
+
+        ya = self._service("youtubeAnalytics", "v2")
+        out: dict[str, dict] = {}
+        end = date.today()
+        for i in range(0, len(video_ids), 200):
+            chunk = video_ids[i:i + 200]
+            try:
+                resp = ya.reports().query(
+                    ids="channel==MINE", startDate=(end - timedelta(days=40)).isoformat(), endDate=end.isoformat(),
+                    metrics="views,likes,comments,shares,averageViewDuration,averageViewPercentage",
+                    dimensions="video", filters="video==" + ",".join(chunk), maxResults=len(chunk)).execute()
+            except HttpError as e:
+                raise self._classify(e) from None
+            cols = [h["name"] for h in resp.get("columnHeaders", [])]
+            for row in resp.get("rows", []) or []:
+                rec = dict(zip(cols, row))
+                out[rec["video"]] = {"shares": int(rec.get("shares") or 0),
+                                     "avg_watch_s": float(rec.get("averageViewDuration") or 0),
+                                     "avg_view_pct": float(rec.get("averageViewPercentage") or 0)}
+        return out

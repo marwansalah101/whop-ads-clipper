@@ -285,3 +285,60 @@ stage and warns above 1.4 GiB.
   buffer), so this is a helper plus `python -m clipper twitch-vods <channel>`, ready for a future feature and used
   by `check` to validate channel names.
 * **Chat:** anonymous IRC (`justinfan…`) never needed keys, and that's unchanged.
+
+## 10. Performance analytics + feedback loop (2026-11-02)
+
+* **Instagram metric names** (media insights on graph.facebook.com):
+  * `plays`, `clips_replays_count`, `ig_reels_aggregated_all_plays_count` and `impressions` were deprecated in v22
+    and for all versions on 21 Apr 2025. **`views`** replaces them.
+  * clipper asks for `views, reach, likes, comments, shares, saved, ig_reels_avg_watch_time`. The save metric is
+    called **`saved`**, not "saves". `ig_reels_avg_watch_time` is in **milliseconds**.
+  * I couldn't confirm the current status of `ig_reels_avg_watch_time` from Meta's page (it was cut off), so names are
+    **validated on the first call**: if Meta rejects the list (error code 100 naming a metric), each name is probed
+    once on its own, unsupported ones are logged and remembered, and collection continues with the rest.
+* **YouTube:**
+  * The Data API (`videos.list part=statistics`, 1 quota unit per 50 videos) gives near-real-time views, likes and
+    comments. Shares, `averageViewDuration` and `averageViewPercentage` exist only in the **Analytics API**
+    (`dimensions=video`, `filters=video==id1,id2,…`). Analytics data typically **lags by about 1–3 days** (stated in
+    YouTube's docs; I couldn't find the exact figure in this round).
+  * So **24-hour views always come from the Data API**. Retention and shares fill in when Analytics has them; the
+    first few snapshots of a Short won't have them.
+  * **Shorts views changed on 31 Mar 2025:** every start or replay now counts, and the old definition lives on as
+    "engaged views" (Analytics Advanced mode). Campaigns pay on the public count, so clipper scores on `views`.
+    Shorts and Reels counts aren't comparable, which is why scores are relative **within a platform**.
+* **"Views at 24 h / 72 h":** snapshots are every 6 h, so they never land exactly on 24 h. clipper interpolates
+  linearly between the snapshots around that age, counting from go-live. A post isn't scored until it has a
+  snapshot at or after 24 h.
+* **Score (0–100, per platform):** each part is the post's **percentile** among that platform's scored posts:
+  * views at 24 h ÷ the account median at 24 h (weight 0.3)
+  * views at 72 h ÷ the median at 72 h (0.3)
+  * engagement rate, (likes + comments + shares + saves) ÷ views (0.2)
+  * retention, average watch time ÷ clip length (0.2)
+
+  Missing parts are dropped and the weights re-normalised. Percentiles keep one viral outlier from dominating, and
+  make Shorts and Reels comparable in the cross-platform breakdowns. Top 20 % = winner, bottom 20 % = loser, once a
+  platform has at least 5 scored posts.
+* **What the feedback loop can actually change** (campaign rules are always applied after it, and every change is
+  written to an `adaptations` table and the log):
+  * **Edit style:** used by file-mode variant generation. Live clips are always `standard`, so the loop doesn't
+    touch them. Each pick is 80 % weighted by past score and 20 % uniformly random, only among the styles the
+    campaign allows.
+  * **Posting slot:** inside an open availability window, clipper may wait for a later ET hour that has scored
+    better (at least 5 posts, at least 5 points better). 20 % of decisions post right away to keep exploring.
+    **Weekday can't be chosen**, because a window is one day, so weekday is reported but not adapted.
+  * **Clip length:** the best length bucket (≥ 5 posts) sets a target, clamped to the campaign's min_s/max_s. It's
+    used by variant generation, the heuristic selector, and as a hint in the LLM prompt.
+  * **LLM prompt:** the top 5 winners' hook, caption and style as examples, plus the bottom 3 as "avoid". Output
+    validation still enforces the campaign's hook length, tags, required text and banned words.
+  * The loop activates when a platform has **≥ 20 scored posts** (`analytics.adapt`, `analytics.min_posts_per_platform`).
+    Only active platforms' scores are used.
+* **Rate limits:** Instagram's Graph API limit for business-use apps scales with the account's impressions, so a new,
+  small account gets a small quota. clipper makes **one insights call per post per cycle** (all metrics together),
+  goes daily after day 7 and stops at day 30. On an error or rate limit that platform backs off (1 h, doubling, up
+  to 24 h) and retries the next cycle. Collection runs in a background thread in the poster, so it **never delays
+  posting**.
+* **Removed posts:**
+  * YouTube: the video id disappears from `videos.list`, or `uploadStatus` is `deleted`/`rejected`.
+  * Instagram: error 100 / "does not exist".
+  * Either way the post is marked `removed_at`, excluded from scoring and further collection, and you get one alert.
+* **TikTok** posts are manual, so they're counted as **untracked** in reports and get no score.

@@ -172,4 +172,7 @@ def test_migration_adds_public_at(tmp_path):
     cols = {r["name"] for r in db.all("PRAGMA table_info(posts)")}
     assert "public_at" in cols
     assert {"live_at", "submit_state", "submit_reminded_at"} <= cols
-    assert db.scalar("SELECT value FROM meta WHERE key='schema_version'") == "3"
+    assert "removed_at" in cols
+    mcols = {r["name"] for r in db.all("PRAGMA table_info(metrics)")}
+    assert {"age_hours", "data_json"} <= mcols
+    assert db.scalar("SELECT value FROM meta WHERE key='schema_version'") == "4"

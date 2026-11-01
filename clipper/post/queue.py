@@ -77,7 +77,32 @@ def posting_gate(db: Database, cfg: AppConfig, now: float) -> tuple[bool, str]:
         if us_minutes_between(cfg, now, latest_start) > 0:
             return False, "waiting for a US posting window inside the availability window"
         return True, "off-peak (no US window in this availability window)"
-    return True, "ok"
+    return slot_choice(db, cfg, now, av, latest_start)
+
+
+def slot_choice(db: Database, cfg: AppConfig, now: float, av, latest_start: float) -> tuple[bool, str]:
+    """Feedback loop: inside a US window, maybe wait for a later ET hour that has scored better."""
+    if not (cfg.analytics.enabled and cfg.analytics.adapt):
+        return True, "ok"
+    try:
+        from ..analytics.adapt import Adapter
+        from ..timeutil import to_local
+
+        ad = Adapter.cached(db, cfg, now)
+        if not ad.active:
+            return True, "ok"
+        hour = to_local(now, cfg.posting.tz).hour
+        later, t = [], now + 3600 - (now % 3600)
+        while t < latest_start:
+            h = to_local(t, cfg.posting.tz).hour
+            if h != hour and h not in later and in_any_window(t, cfg.posting.tz, cfg.posting.windows):
+                later.append(h)
+            t += 3600
+        key = f"slot_decision:{int(av.started or 0)}:{to_local(now, cfg.posting.tz).strftime('%Y%m%d%H')}"
+        wait, reason = ad.should_wait_for_better_slot(hour, later, key)
+        return (False, reason) if wait else (True, reason)
+    except Exception:  # never block posting on analytics
+        return True, "ok"
 
 
 def next_post(db: Database, cfg: AppConfig, platform: str, now: float, owner_available: bool = False) -> Optional[dict]:

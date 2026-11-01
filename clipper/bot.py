@@ -43,6 +43,9 @@ class Bot:
         self.sched.daily("digest", cfg.owner.digest_time, cfg.owner.tz, self.send_digest)
         self.sched.every("ops", 300, self.run_ops)
         self.sched.every("hygiene", 24 * 3600, lambda now: hygiene(self.db, self.cfg, now))
+        if cfg.analytics.enabled:
+            self.sched.weekly("perf_report", cfg.analytics.report_weekday, cfg.analytics.report_time, cfg.owner.tz,
+                              self.send_performance_report)
 
     @property
     def cfg(self) -> AppConfig:
@@ -363,6 +366,13 @@ class Bot:
     def ready_count(self) -> int:
         return int(self.db.scalar("SELECT COUNT(*) FROM posts WHERE status = 'queued'") or 0)
 
+    def send_performance_report(self, now: float) -> None:
+        from .analytics.report import build_report
+
+        for msg in build_report(self.db, self.cfg, now):
+            for i in range(0, len(msg), 3800):  # Telegram limit 4096
+                self.client.send_message(self.chat_id, msg[i:i + 3800])
+
     def handle_command(self, text: str) -> None:
         parts = text.split()
         if not parts:
@@ -370,7 +380,7 @@ class Bot:
         cmd = parts[0].split("@")[0].lower()
         arg = parts[1].lower() if len(parts) > 1 else ""
         if cmd in ("/start", "/help"):
-            self.client.send_message(self.chat_id, "Commands: /available /stop /status /pending /summary /pause <platform> "
+            self.client.send_message(self.chat_id, "Commands: /available /stop /stats /status /pending /summary /pause <platform> "
                                                    "/resume <platform>", availability.keyboard())
         elif cmd == "/available":
             av = availability.state(self.db, self.cfg, time.time())
@@ -379,6 +389,8 @@ class Bot:
         elif cmd == "/stop":
             availability.stop(self.db, self.cfg, time.time())
             self.client.send_message(self.chat_id, "⏹ Stopped: clips stay in the ready queue.")
+        elif cmd == "/stats":
+            self.send_performance_report(time.time())
         elif cmd == "/status":
             self.client.send_message(self.chat_id, self.status_text())
         elif cmd == "/summary":

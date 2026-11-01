@@ -69,8 +69,10 @@ def score_timeline(duration: float, hop: float, rms: np.ndarray, cuts: Iterable[
     return 0.5 * audio + 0.25 * cut_score + 0.25 * speech_score + 0.3 * emph_score
 
 
-def target_length(rules: Rules) -> float:
-    return float(min(rules.max_s, max(rules.min_s, 30.0)))
+def target_length(rules: Rules, preferred: Optional[float] = None) -> float:
+    """Default 30 s, or a learned preference; campaign min_s/max_s always win."""
+    base = 30.0 if preferred is None else float(preferred)
+    return float(min(rules.max_s, max(rules.min_s, base)))
 
 
 def _nearest(points: list[float], t: float, lo: float, hi: float) -> Optional[float]:
@@ -82,10 +84,10 @@ def _nearest(points: list[float], t: float, lo: float, hi: float) -> Optional[fl
 
 
 def choose_window(peak: float, duration: float, rules: Rules, cuts: list[float], segments: list[Segment],
-                  style: str = "standard", shift: float = 0.0) -> Optional[tuple[float, float]]:
+                  style: str = "standard", shift: float = 0.0, preferred_len: Optional[float] = None) -> Optional[tuple[float, float]]:
     if duration < rules.min_s:
         return None
-    length = min(target_length(rules), duration)
+    length = min(target_length(rules, preferred_len), duration)
     lead = LEAD_FRAC.get(style, 0.35) * length
     start = peak - lead + shift
     seg_starts = [s.start for s in segments]
@@ -111,7 +113,7 @@ def choose_window(peak: float, duration: float, rules: Rules, cuts: list[float],
 
 def generate_variants(duration: float, rms: np.ndarray, hop: float, cuts: list[float], segments: list[Segment],
                       rules: Rules, styles: list[str], max_variants: int, gate: GateCfg,
-                      existing: Iterable[tuple[float, float, str]] = ()) -> list[VariantSpec]:
+                      existing: Iterable[tuple[float, float, str]] = (), preferred_len: Optional[float] = None) -> list[VariantSpec]:
     """Produce up to ``max_variants`` distinct variants (minus ``existing``)."""
     existing = list(existing)
     budget = max_variants - len(existing)
@@ -119,7 +121,7 @@ def generate_variants(duration: float, rms: np.ndarray, hop: float, cuts: list[f
         return []
     styles = styles or ["standard"]
     score = score_timeline(duration, hop, rms, cuts, segments)
-    length = target_length(rules)
+    length = target_length(rules, preferred_len)
     peaks = find_peaks(score, hop, min_distance_s=max(5.0, length * 0.6), top_k=max(4, max_variants * 2))
     if not peaks:
         return []
@@ -144,7 +146,7 @@ def generate_variants(duration: float, rms: np.ndarray, hop: float, cuts: list[f
             if len(accepted) >= budget:
                 return accepted
             style = styles[(i + r) % len(styles)]
-            win = choose_window(peak, duration, rules, cuts, segments, style=style, shift=shift)
+            win = choose_window(peak, duration, rules, cuts, segments, style=style, shift=shift, preferred_len=preferred_len)
             if win is None:
                 continue
             start, end = win

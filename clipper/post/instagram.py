@@ -11,7 +11,7 @@ from typing import Any, Callable, Optional
 import httpx
 
 from ..alerts import alert
-from ..auth.instagram import EXPIRY_ALERT_S, InstagramAuth, _check, fmt_expiry
+from ..auth.instagram import EXPIRY_ALERT_S, GraphError, InstagramAuth, _check, fmt_expiry
 from ..config import AppConfig, InstagramCfg
 from ..db import Database
 from ..errors import AuthError, PublishError, TransientError
@@ -125,6 +125,69 @@ class InstagramPublisher:
             out[mid] = {"views": views}
         return out
 
+    # ------------------------------------------------------------------ analytics snapshot
+    METRIC_MAP = {"views": "views", "reach": "reach", "likes": "likes", "comments": "comments", "shares": "shares",
+                  "saved": "saves", "ig_reels_avg_watch_time": "avg_watch_s", "total_interactions": "interactions"}
+    wanted_metrics: list[str] = ["views", "reach", "likes", "comments", "shares", "saved", "ig_reels_avg_watch_time"]
+    _supported: Optional[list[str]] = None
+    unsupported_metrics: list[str] = []
+
+    @staticmethod
+    def _values(body: dict) -> dict[str, float]:
+        out = {}
+        for item in body.get("data", []):
+            if item.get("values"):
+                out[item["name"]] = item["values"][0].get("value", 0)
+            elif item.get("total_value"):
+                out[item["name"]] = item["total_value"].get("value", 0)
+        return out
+
+    def _validate_metrics(self, media_id: str) -> list[str]:
+        """First-call validation: probe each wanted metric alone; keep the ones Meta accepts, log the rest."""
+        ok, bad = [], []
+        for m in self.wanted_metrics:
+            try:
+                self._get(f"{media_id}/insights", f"insights[{m}]", metric=m)
+                ok.append(m)
+            except GraphError as e:
+                if e.object_missing:
+                    raise
+                bad.append(m)
+        if bad:
+            log.warning("instagram insights: unsupported metric(s) %s ignored (using %s)", bad, ok)
+        self.unsupported_metrics = bad
+        return ok
+
+    def snapshot(self, media_ids: list[str]) -> dict:
+        from ..analytics.collect import REMOVED
+
+        out: dict = {}
+        for mid in media_ids:
+            metrics = self._supported or self.wanted_metrics
+            try:
+                try:
+                    body = self._get(f"{mid}/insights", "insights", metric=",".join(metrics))
+                except GraphError as e:
+                    if e.object_missing or self._supported is not None or e.code != 100:
+                        raise
+                    self._supported = self._validate_metrics(mid)
+                    body = self._get(f"{mid}/insights", "insights", metric=",".join(self._supported)) if self._supported else {}
+                else:
+                    if self._supported is None:
+                        self._supported = list(metrics)
+            except GraphError as e:
+                if e.object_missing:
+                    out[mid] = REMOVED
+                else:
+                    log.warning("instagram insights for %s failed: %s", mid, e)
+                continue
+            vals = self._values(body)
+            rec = {self.METRIC_MAP.get(k, k): v for k, v in vals.items()}
+            if "avg_watch_s" in rec:
+                rec["avg_watch_s"] = float(rec["avg_watch_s"]) / 1000.0  # API reports milliseconds
+            out[mid] = rec
+        return out
+
     def audience(self) -> dict[str, int]:
         body = self._get(f"{self.auth.user_id}/insights", "follower demographics", metric="follower_demographics",
                          period="lifetime", metric_type="total_value", breakdown="country")
@@ -185,11 +248,12 @@ def maintenance_jobs(db: Database, cfg: AppConfig, auth: InstagramAuth) -> list:
     return [("ig_token_expiry", 12 * 3600, lambda now: expiry_job(db, cfg, auth, now))]
 
 
-def build_instagram(cfg: AppConfig, db: Database) -> tuple[InstagramPublisher, list]:
+def build_instagram(cfg: AppConfig, db: Database) -> tuple[InstagramPublisher, list]:  # noqa: C901
     auth = InstagramAuth(cfg.tokens_dir)
     if not auth.exists():
         raise AuthError("instagram", "instagram enabled but tokens/instagram.json missing: run `python -m clipper.auth instagram`")
     fs = FileServer(cfg.serve.bind, cfg.serve.port, cfg.data_dir / "serve")
     tunnel = Tunnel(cfg.serve, lambda: fs.port)
     pub = InstagramPublisher(auth, cfg.platforms.instagram, fs, tunnel)
+    pub.wanted_metrics = list(cfg.analytics.ig_metrics)
     return pub, maintenance_jobs(db, cfg, auth)

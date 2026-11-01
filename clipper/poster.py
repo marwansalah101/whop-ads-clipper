@@ -35,7 +35,9 @@ class Poster:
         self._stop = False
         self.sched = Scheduler(db, "poster")
         cfg = cfgm.get()
-        self.sched.every("tracking", cfg.tracking.interval_h * 3600, self.run_tracking, run_at_start=False)
+        # snapshot collection checks hourly which posts are due (6 h for 7 days, then daily); runs in a thread
+        self.sched.every("tracking", 3600, self.run_tracking_async, run_at_start=False)
+        self._tracking_thread = None
         self.sched.every("yt_public_check", 5 * 60, self.check_pending_public, run_at_start=False)
         for name, every_s, fn in maintenance or []:
             self.sched.every(name, every_s, fn)
@@ -277,6 +279,21 @@ class Poster:
         return n
 
     # ------------------------------------------------------------------ tracking
+    def run_tracking_async(self, now: float) -> None:
+        import threading
+
+        if self._tracking_thread is not None and self._tracking_thread.is_alive():
+            return  # previous cycle still running: never queue up, never block posting
+        self._tracking_thread = threading.Thread(target=self._tracking_safe, args=(now,), name="analytics", daemon=True)
+        self._tracking_thread.start()
+
+    def _tracking_safe(self, now: float) -> None:
+        try:
+            self.run_tracking(now)
+        except Exception as e:
+            log.exception("analytics cycle failed")
+            self.db.log_error("analytics", repr(e))
+
     def run_tracking(self, now: float) -> None:
         collect_metrics(self.db, self.cfg, self.trackers, now)
         collect_audience(self.db, self.cfg, self.trackers, now)

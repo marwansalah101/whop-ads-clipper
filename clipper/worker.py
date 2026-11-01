@@ -287,8 +287,19 @@ class Worker:
             return 0
         rms = media.rms_series(src["local_path"], hop_s=RMS_HOP) if media.has_audio(src["local_path"]) else np.zeros(0)
         # max_variants applies to non-rejected output; `taken` only prevents re-proposing the same ranges
-        variants = generate_variants(src["duration"], rms, RMS_HOP, cuts, segs, camp.rules, camp.styles(),
-                                     max_variants=budget + len(taken), gate=self.cfg.gate, existing=taken)
+        styles, preferred_len = camp.styles(), None
+        try:
+            from .analytics.adapt import Adapter
+
+            ad = Adapter.cached(self.db, self.cfg)
+            if ad.active:  # learned order/length, always within the campaign's allowed styles and min/max length
+                styles = ad.style_order(camp.styles(), context=f"{camp.name}/source {src['id']}")
+                preferred_len = ad.length_target(camp.rules, context=camp.name)
+        except Exception:
+            log.exception("adaptation unavailable; using defaults")
+        variants = generate_variants(src["duration"], rms, RMS_HOP, cuts, segs, camp.rules, styles,
+                                     max_variants=budget + len(taken), gate=self.cfg.gate, existing=taken,
+                                     preferred_len=preferred_len)
         variants = variants[:budget]
         for v in variants:
             w0 = max(0.0, v.start - WINDOW_SLACK_S)

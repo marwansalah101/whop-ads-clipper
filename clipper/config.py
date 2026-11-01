@@ -390,6 +390,28 @@ class TrackingCfg(_Base):
     audience_every_days: int = 7
 
 
+class AnalyticsCfg(_Base):
+    enabled: bool = True
+    adapt: bool = True                       # feedback loop (needs min_posts_per_platform scored posts)
+    min_posts_per_platform: int = Field(default=20, ge=1)
+    explore_rate: float = Field(default=0.2, ge=0, le=1)
+    winner_pct: float = Field(default=0.2, gt=0, lt=0.5)
+    min_group_n: int = Field(default=5, ge=1)
+    snapshot_every_h: float = 6.0            # first 7 days
+    daily_until_days: int = 30
+    report_weekday: Literal["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"] = "Sun"
+    report_time: str = "09:00"               # owner tz
+    ig_metrics: list[str] = Field(default_factory=lambda: ["views", "reach", "likes", "comments", "shares", "saved",
+                                                           "ig_reels_avg_watch_time"])
+    youtube_analytics: bool = True
+    slot_margin: float = 5.0                 # score points a later ET hour must beat the current one by
+
+    @field_validator("report_time")
+    @classmethod
+    def _rt(cls, v: str) -> str:
+        return _check_time(v)
+
+
 class OpsCfg(_Base):
     disk_alert_pct: float = 85.0
     keep_rendered_days: int = 7
@@ -413,6 +435,7 @@ class AppConfig(_Base):
     serve: ServeCfg = Field(default_factory=ServeCfg)
     tracking: TrackingCfg = Field(default_factory=TrackingCfg)
     ops: OpsCfg = Field(default_factory=OpsCfg)
+    analytics: AnalyticsCfg = Field(default_factory=AnalyticsCfg)
     campaigns: list[Campaign] = Field(default_factory=list)
 
     @model_validator(mode="after")

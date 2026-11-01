@@ -70,7 +70,7 @@ def choose_range(c: CandidateInfo, b: CampaignBrief) -> tuple[float, float] | No
     avail = c.win_end - c.win_start
     if avail < b.min_s - 0.05:
         return None
-    length = min(avail, b.max_s)
+    length = min(avail, b.max_s if b.preferred_len is None else max(b.min_s, min(b.max_s, b.preferred_len)))
     peak = c.peak_t if c.peak_t is not None else (c.win_start + c.win_end) / 2
     lead = 0.6 if c.edit_style == "wait_for_it" else 0.4
     start = max(c.win_start, min(peak - lead * length, c.win_end - length))

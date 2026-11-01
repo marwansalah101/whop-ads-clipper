@@ -81,12 +81,13 @@ def brief_for(camp: Campaign, remaining: int) -> CampaignBrief:
                          list(r.banned_words), max(0, remaining), list(camp.extra_hashtags))
 
 
-def llm_select(provider: LLMProvider, cands: list[CandidateInfo], briefs: dict[str, CampaignBrief]) -> list[Decision]:
+def llm_select(provider: LLMProvider, cands: list[CandidateInfo], briefs: dict[str, CampaignBrief],
+               winners: Optional[list[dict]] = None, losers: Optional[list[dict]] = None) -> list[Decision]:
     """One call, validated; on invalid output retry exactly once with the error fed back."""
     feedback: Optional[str] = None
     last_err: Optional[Exception] = None
     for attempt in range(2):
-        prompt = build_prompt(cands, briefs, error_feedback=feedback)
+        prompt = build_prompt(cands, briefs, error_feedback=feedback, winners=winners, losers=losers)
         try:
             raw = provider.complete(prompt, OUTPUT_SCHEMA)
             out: BatchOutput = parse_output(raw)
@@ -137,6 +138,20 @@ def run_selection(db: Database, cfg: AppConfig, provider_factory: ProviderFactor
     if not cands:
         return stats
     batch_id = int(now)
+    winners: list[dict] = []
+    losers: list[dict] = []
+    try:
+        from ..analytics.adapt import Adapter
+
+        ad = Adapter.cached(db, cfg, now)
+        if ad.active:
+            winners, losers = ad.prompt_examples()
+            for name, b in briefs.items():
+                camp = cfg.campaign(name)
+                if camp is not None:
+                    b.preferred_len = ad.length_target(camp.rules, context=f"select/{name}")
+    except Exception:
+        log.exception("adaptation unavailable; selecting without learned preferences")
     providers: list[LLMProvider] = []
     try:
         providers = _as_list(provider_factory(cfg))
@@ -148,7 +163,7 @@ def run_selection(db: Database, cfg: AppConfig, provider_factory: ProviderFactor
     failures: list[str] = []
     for provider in providers:
         try:
-            decisions = llm_select(provider, cands, briefs)
+            decisions = llm_select(provider, cands, briefs, winners, losers)
             selector = provider.name
             break
         except SelectionError as e:

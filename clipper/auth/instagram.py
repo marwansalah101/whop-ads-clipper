@@ -40,6 +40,21 @@ REFRESH_EVERY_S = 30 * 86400
 MIN_AGE_FOR_REFRESH_S = 24 * 3600
 
 
+class GraphError(RuntimeError):
+    """Non-auth, non-transient Graph API error with Meta's code/subcode."""
+
+    def __init__(self, message: str, code=None, subcode=None, api_message: str = ""):
+        super().__init__(message)
+        self.code = code
+        self.subcode = subcode
+        self.api_message = api_message
+
+    @property
+    def object_missing(self) -> bool:
+        m = self.api_message.lower()
+        return self.subcode == 33 or "does not exist" in m or "cannot be loaded due to missing permissions" in m
+
+
 def _check(r: httpx.Response, what: str) -> dict:
     try:
         body = r.json()
@@ -56,7 +71,8 @@ def _check(r: httpx.Response, what: str) -> dict:
             raise AuthError("instagram", f"{what}: {msg}")
         if code in (4, 9, 17, 32, 613, 2) or r.status_code == 429:
             raise TransientError(f"instagram {what} rate limited: {msg}", retry_after=3600)
-        raise RuntimeError(f"instagram {what} failed: HTTP {r.status_code} code {code}: {msg}")
+        sub = err.get("error_subcode") if isinstance(err, dict) else None
+        raise GraphError(f"instagram {what} failed: HTTP {r.status_code} code {code}: {msg}", code, sub, msg or "")
     return body
 
 

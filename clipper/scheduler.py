@@ -23,6 +23,7 @@ class _Job:
     at: Optional[str] = None
     tz: Optional[str] = None
     run_at_start: bool = True
+    weekday: Optional[int] = None  # 0=Mon .. 6=Sun for weekly jobs
 
 
 class Scheduler:
@@ -37,6 +38,10 @@ class Scheduler:
     def daily(self, name: str, hhmm: str, tz: str, fn: Callable[[float], object]) -> None:
         self.jobs.append(_Job(name, fn, at=hhmm, tz=tz))
 
+    def weekly(self, name: str, weekday: str, hhmm: str, tz: str, fn: Callable[[float], object]) -> None:
+        days = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+        self.jobs.append(_Job(name, fn, at=hhmm, tz=tz, weekday=days.index(weekday)))
+
     def _key(self, job: _Job) -> str:
         return f"sched:{self.prefix}:{job.name}"
 
@@ -48,6 +53,8 @@ class Scheduler:
             return now - float(last) >= job.every_s
         today = local_date_str(now, job.tz)
         if last == today:
+            return False
+        if job.weekday is not None and to_local(now, job.tz).weekday() != job.weekday:
             return False
         t = parse_hhmm(job.at)
         return to_local(now, job.tz).time() >= t

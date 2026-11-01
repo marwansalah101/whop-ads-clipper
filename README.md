@@ -497,6 +497,7 @@ Some campaigns require you to submit a post on Whop **within 30 minutes of it go
   * `/available` and `/stop`
   * `/status`: availability, queues, paused platforms, service heartbeats
   * `/pending`
+  * `/stats`: the performance report on demand
   * `/summary`
   * `/pause <platform>` and `/resume <platform>`
 * **Alerts:**
@@ -507,6 +508,36 @@ Some campaigns require you to submit a post on Whop **within 30 minutes of it go
   * LLM failures, source or render failures
   * a live buffer that hits its size cap
 * **Disk hygiene:** rendered files are deleted 7 days after all their posts are done. Database rows are kept. Original sources are kept.
+
+## 7b. Performance analytics and the feedback loop
+
+* **Snapshots:** after a post goes live, clipper collects its metrics **every 6 h for 7 days, then daily until day 30**.
+  * **YouTube:** views, likes and comments from the Data API, plus shares, average view duration and average view %
+    from the Analytics API. Analytics lags about 1–3 days, so those fields appear later.
+  * **Instagram:** views, reach, likes, comments, shares, saved and average watch time. Metric names are checked on
+    the first call; any Meta rejects are logged and skipped.
+  * **TikTok:** posts are manual, so they're counted as untracked.
+  * A post that disappears is marked **removed**, excluded from scoring, and you get one alert.
+  * On API errors or rate limits, that platform backs off and retries in a later cycle. Collection runs in the
+    background and never delays posting.
+* **Score (0–100, relative within a platform):**
+  * views at 24 h vs the account median at 24 h
+  * the same at 72 h
+  * engagement rate: (likes + comments + shares + saves) ÷ views
+  * retention: average watch time ÷ clip length
+
+  Top 20 % = winner, bottom 20 % = loser.
+* **Report:** every **Sunday 09:00 Cairo**, or on demand with `/stats`:
+  * top 5 and bottom 5 posts per platform
+  * breakdowns by edit style, length, ET posting hour, weekday and campaign
+  * groups with fewer than 5 posts show "not enough data"
+* **Feedback loop** (`analytics.adapt`) switches on per platform once it has **20 scored posts**:
+  * **Edit style** order for new variants: 80 % weighted by past score, 20 % random, only among the campaign's allowed styles.
+  * **Posting slot:** inside an open window, clipper may wait for a later ET hour that has scored better. 20 % of
+    decisions post right away to keep exploring.
+  * **Clip length:** nudged toward the best-scoring length bucket, clamped to the campaign's min/max.
+  * **Selection prompt:** includes the top 5 winners' hooks, captions and styles, and the bottom 3 as "avoid".
+  * Campaign rules always win. Every adaptation is logged, both in the `adaptations` table and in the worker/poster logs.
 
 ## 8. How clips are made
 

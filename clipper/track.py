@@ -14,53 +14,12 @@ from .timeutil import fmt_local
 log = logging.getLogger(__name__)
 
 
-def est_earnings(views: int, rate_per_1k: float, min_payout: float, max_payout: Optional[float]) -> float:
-    e = views / 1000.0 * rate_per_1k
-    if e < min_payout:
-        return 0.0
-    if max_payout is not None:
-        e = min(e, max_payout)
-    return round(e, 2)
+from .analytics.collect import collect_snapshots, est_earnings  # noqa: E402  (re-exported)
 
 
 def collect_metrics(db: Database, cfg: AppConfig, trackers: dict[str, Any], now: Optional[float] = None) -> int:
-    """Fetch views for recent published posts and store a metrics row each. Returns rows written."""
-    now = now or time.time()
-    since = now - cfg.tracking.lookback_days * 86400
-    written = 0
-    for platform, tracker in trackers.items():
-        if tracker is None or not hasattr(tracker, "stats") or db.platform_paused(platform):
-            continue
-        rows = db.all(
-            "SELECT p.id, p.external_id, k.name AS campaign FROM posts p JOIN clips c ON c.id = p.clip_id "
-            "JOIN campaigns k ON k.id = c.campaign_id WHERE p.platform = ? AND p.status = 'published' "
-            "AND p.external_id IS NOT NULL AND p.published_at >= ?",
-            (platform, since),
-        )
-        if not rows:
-            continue
-        try:
-            stats = tracker.stats([r["external_id"] for r in rows])
-        except AuthError as e:
-            db.pause_platform(platform, str(e))
-            alert(db, f"auth:{platform}", f"{platform} paused: {e}", cfg.ops.alert_cooldown_h)
-            continue
-        except (TransientError, Exception) as e:
-            log.warning("tracking %s failed: %s", platform, e)
-            db.log_error("track", f"{platform}: {e}")
-            continue
-        for r in rows:
-            st = stats.get(r["external_id"])
-            if st is None:
-                continue
-            camp = cfg.campaign(r["campaign"])
-            rate = camp.rate_per_1k.get(platform, 0.0) if camp else 0.0
-            earn = est_earnings(int(st.get("views", 0)), rate, camp.min_payout if camp else 0, camp.max_payout if camp else None)
-            db.insert("metrics", post_id=r["id"], ts=now, views=int(st.get("views", 0)), likes=st.get("likes"),
-                      comments=st.get("comments"), est_earnings=earn)
-            written += 1
-    log.info("tracking: %d metric rows", written)
-    return written
+    """Snapshot due posts (6 h for 7 days, then daily to day 30). Returns rows written."""
+    return sum(collect_snapshots(db, cfg, trackers, now).values())
 
 
 def collect_audience(db: Database, cfg: AppConfig, trackers: dict[str, Any], now: Optional[float] = None, force: bool = False) -> int:

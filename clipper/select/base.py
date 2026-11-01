@@ -39,6 +39,7 @@ class CampaignBrief:
     banned_words: list[str]
     remaining_today: int
     extra_hashtags: list[str] = field(default_factory=list)
+    preferred_len: Optional[float] = None  # learned target length (already clamped to min_s..max_s)
 
 
 class Decision(BaseModel):
@@ -120,12 +121,21 @@ def _fmt_rules(b: CampaignBrief) -> dict:
         "required_text": b.required_text,
         "banned_words": b.banned_words,
         "remaining_today": b.remaining_today,
+        **({"preferred_length_s": b.preferred_len} if b.preferred_len else {}),
     }
 
 
 def build_prompt(cands: list[CandidateInfo], briefs: dict[str, CampaignBrief], error_feedback: Optional[str] = None,
-                 transcript_chars: int = 1500) -> str:
-    parts = [SYSTEM_INSTRUCTIONS, "", "CAMPAIGNS:", json.dumps([_fmt_rules(b) for b in briefs.values()], indent=1), "", "CANDIDATES:"]
+                 transcript_chars: int = 1500, winners: Optional[list[dict]] = None, losers: Optional[list[dict]] = None) -> str:
+    parts = [SYSTEM_INSTRUCTIONS, "", "CAMPAIGNS:", json.dumps([_fmt_rules(b) for b in briefs.values()], indent=1)]
+    if winners:
+        parts += ["", "WHAT PERFORMED BEST on our accounts (learn the pattern, never copy text; campaign rules above still apply):",
+                  json.dumps(winners, ensure_ascii=False, indent=1)]
+    if losers:
+        parts += ["", "WHAT PERFORMED WORST (avoid these patterns):", json.dumps(losers, ensure_ascii=False, indent=1)]
+    if any(b.preferred_len for b in briefs.values()):
+        parts += ["", "When a campaign has preferred_length_s, aim for about that length (it must still be within min_s..max_s)."]
+    parts += ["", "CANDIDATES:"]
     for c in cands:
         parts.append(json.dumps({
             "candidate_id": c.id,

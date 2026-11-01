@@ -16,10 +16,11 @@ from typing import Any, Iterable, Iterator, Optional
 
 log = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 MIGRATIONS = [("posts", "public_at", "REAL"), ("posts", "live_at", "REAL"), ("posts", "submit_state", "TEXT"),
-              ("posts", "submit_reminded_at", "REAL")]
+              ("posts", "submit_reminded_at", "REAL"), ("posts", "removed_at", "REAL"),
+              ("metrics", "age_hours", "REAL"), ("metrics", "data_json", "TEXT")]
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
@@ -120,6 +121,7 @@ CREATE TABLE IF NOT EXISTS posts (
     live_at REAL,                       -- when the post went live / was handed off (submission clock starts)
     submit_state TEXT,                  -- pending|submitted|expired_unsubmitted|submitted_late
     submit_reminded_at REAL,
+    removed_at REAL,                    -- taken down / deleted on the platform (excluded from scoring)
     created_at REAL NOT NULL,
     updated_at REAL NOT NULL,
     UNIQUE(clip_id, platform)
@@ -139,7 +141,9 @@ CREATE TABLE IF NOT EXISTS metrics (
     views INTEGER NOT NULL DEFAULT 0,
     likes INTEGER,
     comments INTEGER,
-    est_earnings REAL NOT NULL DEFAULT 0
+    est_earnings REAL NOT NULL DEFAULT 0,
+    age_hours REAL,                     -- hours since the post went live
+    data_json TEXT                      -- full metric snapshot (platform-specific names normalised)
 );
 CREATE INDEX IF NOT EXISTS idx_metrics_post ON metrics(post_id, ts);
 
@@ -171,6 +175,13 @@ CREATE TABLE IF NOT EXISTS notifications (
     sent_at REAL
 );
 CREATE INDEX IF NOT EXISTS idx_notif_status ON notifications(status);
+
+CREATE TABLE IF NOT EXISTS adaptations (
+    id INTEGER PRIMARY KEY,
+    ts REAL NOT NULL,
+    kind TEXT NOT NULL,                 -- style_order|length_target|slot|prompt_examples
+    detail_json TEXT NOT NULL
+);
 
 CREATE TABLE IF NOT EXISTS heartbeats (
     component TEXT PRIMARY KEY,

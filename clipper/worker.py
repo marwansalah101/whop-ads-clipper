@@ -24,12 +24,12 @@ from . import approval
 from .config import AppConfig, Campaign, ConfigManager
 from .db import Database, dumps, loads
 from .detect.scenes import detect_cuts
-from .detect.variants import generate_variants, story_moments
+from .detect.variants import generate_variants, story_moments, story_target
 from .gate import gate_clip
 from .render import RenderJob, render
 from .story import StorySegment, segments_from_json as story_from_json
 from .story_render import StoryRenderJob, render_story
-from .select.runner import ProviderFactory, make_providers, run_selection
+from .select.runner import ProviderFactory, funnel_line, make_providers, run_selection
 from .heavy import configure as configure_heavy_lock
 from .heavy import heavy_job
 from .transcribe import (Transcriber, make_transcriber, segments_from_json, segments_to_json, slice_segments,
@@ -48,7 +48,8 @@ class Worker:
                  provider_factory: ProviderFactory = make_providers, downloader: Optional[Downloader] = None,
                  render_fn: Callable = render, silence_fn: Callable = media.silence_ratio,
                  scene_fn: Callable = detect_cuts, story_render_fn: Callable = render_story,
-                 face_fn: Optional[Callable] = None, caption_transcriber: Optional[Transcriber] = None):
+                 face_fn: Optional[Callable] = None, caption_transcriber: Optional[Transcriber] = None,
+                 startup: bool = True):
         self.cfgm = cfgm
         self.db = db
         cfg = cfgm.get()
@@ -65,8 +66,9 @@ class Worker:
         self._cfg_version = -1
         self._stop = False
         self.progress = Progress(db, "worker")
-        self.recover()
-        clean_partials(db, cfg)
+        if startup:  # CLI tools (reanalyze) reuse the analysis steps without touching the service's in-flight work
+            self.recover()
+            clean_partials(db, cfg)
 
     @property
     def cfg(self) -> AppConfig:
@@ -166,6 +168,7 @@ class Worker:
         else:
             self.db.update("clips", clip["id"], status="rejected", reject_reason=res.reason)
             log.info("clip %d rejected: %s", clip["id"], res.reason)
+        log.info("funnel %s", funnel_line(self.db, clip["source_key"]))
         return True
 
     def step_render(self, now: float) -> bool:
@@ -216,6 +219,7 @@ class Worker:
                            render_style=layout)
             if not needs_ok:
                 approval.queue_posts(self.db, self.cfg, clip["id"], camp)
+        log.info("funnel %s", funnel_line(self.db, clip["source_key"]))
         if needs_ok:
             approval.request_approval(self.db, dict(self.db.one("SELECT * FROM clips WHERE id = ?", (clip["id"],))), camp)
             log.info("clip %d rendered -> %s (waiting for owner approval)", clip["id"], out)
@@ -367,7 +371,7 @@ class Worker:
     def analysis_path(self, src_id: int) -> Path:
         return self.cfg.data_dir / "sources" / "analysis" / f"src{src_id}.json"
 
-    def analyze_source(self, src: dict, now: float) -> None:
+    def analyze_source(self, src: dict, now: float, candidate_status: str = "ready") -> None:
         self.db.update("sources", src["id"], status="analyzing")
         path = src["local_path"]
         try:
@@ -395,9 +399,9 @@ class Worker:
             log.exception("analysis of source %d failed", src["id"])
             return
         self.db.kv_set(f"topup:{src['id']}", now)
-        self.make_variants(self.db.one("SELECT * FROM sources WHERE id = ?", (src["id"],)))
+        self.make_variants(self.db.one("SELECT * FROM sources WHERE id = ?", (src["id"],)), status=candidate_status)
 
-    def make_variants(self, src: dict) -> int:
+    def make_variants(self, src: dict, status: str = "ready") -> int:
         camp = self.campaign_for(src["campaign_id"])
         if camp is None or not src["transcript_path"] or not Path(src["transcript_path"]).is_file():
             return 0
@@ -406,19 +410,23 @@ class Worker:
         cuts = data.get("cuts", [])
         source_key = f"file:{src['id']}"
         existing_live = self.db.all(
-            "SELECT signals_json, edit_style, status FROM candidates WHERE source_key = ?", (source_key,)
+            "SELECT signals_json, edit_style, status, peak_t FROM candidates WHERE source_key = ? AND status != 'superseded'",
+            (source_key,)
         )
         taken, active = [], 0
         for r in existing_live:
             sig = loads(r["signals_json"], {})
             if "var_start" in sig:
                 taken.append((sig["var_start"], sig["var_end"], r["edit_style"]))
-            if r["status"] in ("new", "ready"):
+            if r["status"] in ("new", "ready", "hold"):
                 active += 1
         active += int(self.db.scalar(
             "SELECT COUNT(*) FROM clips WHERE source_key = ? AND status NOT IN ('rejected', 'failed')", (source_key,)
         ) or 0)
-        budget = camp.max_variants - active
+        story = camp.effective_layout() == "headline"
+        target = (story_target(src["duration"] or 0.0, camp.max_variants, camp.candidate_every_min) if story
+                  else camp.max_variants)
+        budget = target - active
         if budget <= 0:
             return 0
         rms = media.rms_series(src["local_path"], hop_s=RMS_HOP) if media.has_audio(src["local_path"]) else np.zeros(0)
@@ -433,11 +441,13 @@ class Worker:
                 preferred_len = ad.length_target(camp.rules, context=camp.name)
         except Exception:
             log.exception("adaptation unavailable; using defaults")
-        if camp.effective_layout() == "headline":
-            # story candidates: one per moment (peaks >= 60 s apart), window up to 3 min
-            peaks = [loads(r["signals_json"], {}).get("moment_peak") for r in existing_live]
+        if story:
+            # story candidates: one per moment (peaks >= 60 s apart, ~1 per candidate_every_min across the
+            # whole source), window up to 3 min.  Moments already taken (incl. kept clips) are not re-proposed.
+            peaks = [loads(r["signals_json"], {}).get("moment_peak", r["peak_t"]) for r in existing_live]
             variants = story_moments(src["duration"], rms, RMS_HOP, cuts, segs, budget,
-                                     existing_peaks=[p for p in peaks if p is not None])
+                                     existing_peaks=[p for p in peaks if p is not None],
+                                     bucket_s=camp.candidate_every_min * 60.0)
         else:
             variants = generate_variants(src["duration"], rms, RMS_HOP, cuts, segs, camp.rules, styles,
                                          max_variants=budget + len(taken), gate=self.cfg.gate, existing=taken,
@@ -452,10 +462,12 @@ class Worker:
                 media_path=src["local_path"], media_offset=0.0, win_start=w0, win_end=w1, peak_t=v.peak,
                 score=v.score, edit_style=v.style,
                 signals_json=dumps({**v.signals, "var_start": v.start, "var_end": v.end}),
-                transcript_json=segments_to_json(slice_segments(segs, w0, w1)), status="ready",
+                transcript_json=segments_to_json(slice_segments(segs, w0, w1)), status=status,
             )
         if variants:
-            log.info("source %d: %d new variant candidates", src["id"], len(variants))
+            log.info("source %d (%.0f min): %d new candidates (target %d, %d already active)", src["id"],
+                     (src["duration"] or 0) / 60, len(variants), target, active)
+            log.info("funnel %s", funnel_line(self.db, source_key))
         return len(variants)
 
     def tmp_dir(self) -> Path:

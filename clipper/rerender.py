@@ -21,6 +21,8 @@ from . import media
 from .config import AppConfig
 from .db import Database, dumps, loads
 from .select.base import CandidateInfo
+from .approval import discard_posts, purge_queue
+from .select.heuristic import story_fallback
 from .select.runner import ProviderFactory, _ref_id, brief_for, choose, make_providers, story_clip_fields
 from .story import intensity_string, moment_window
 from .transcribe import segments_from_json, segments_to_json, slice_segments
@@ -44,6 +46,8 @@ def eligible_clips(db: Database, campaign_id: int, include_restyled: bool = Fals
         r = dict(r)
         if r["status"] == "rejected" and not (r.get("render_path") or ""):
             continue  # never rendered: a gate rejection, not an old-style render
+        if r.get("owner_state") == "rejected" or (r.get("reject_reason") or "").startswith("discarded"):
+            continue  # you rejected it, or reanalyze replaced it
         if not include_restyled and r.get("render_style") == "headline" and r.get("segments_json"):
             continue
         if not Path(r["media_path"]).is_file():
@@ -92,10 +96,12 @@ def rerender_campaign(db: Database, cfg: AppConfig, campaign: str, provider_fact
     if camp.effective_layout() != "headline":
         raise SystemExit(f"campaign {campaign!r} uses layout {camp.layout!r}; set layout: auto or headline first")
     cid = db.campaign_id(camp.name)
+    purged = purge_queue(db, cfg, camp) if not dry_run else {"old_style": 0, "to_approval": 0}
     clips = eligible_clips(db, cid, include_restyled)[: limit or None]
     stats = {"eligible": len(clips), "rebuilt": 0, "kept_old": 0, "skipped_posted": int(db.scalar(
         f"SELECT COUNT(DISTINCT clip_id) FROM posts p JOIN clips c ON c.id = p.clip_id WHERE c.campaign_id = ? "
-        f"AND p.status IN ({','.join('?' * len(POSTED))})", (cid, *POSTED)) or 0), "selector": None, "dry_run": dry_run}
+        f"AND p.status IN ({','.join('?' * len(POSTED))})", (cid, *POSTED)) or 0), "selector": None, "dry_run": dry_run,
+        "fallback": 0, "clips": [], "purged": purged}
     if dry_run or not clips:
         stats["clip_ids"] = [c["id"] for c in clips]
         return stats
@@ -120,21 +126,33 @@ def rerender_campaign(db: Database, cfg: AppConfig, campaign: str, provider_fact
         briefs = {camp.name: brief_for(camp, len(cands), cfg)}  # rebuilding doesn't use the daily quota
         decisions, selector = choose(db, cfg, cands, briefs, provider_factory, now)
         stats["selector"] = selector
+        by_id = {c.id: c for c in cands}
         for d in decisions:
             clip = next(c for c in group if c["id"] == d.candidate_id)
             if not d.keep or not d.segments:
-                stats["kept_old"] += 1
-                log.info("clip %d: no valid story found; left unchanged", clip["id"])
-                continue
+                # the clip already exists, so a "drop" isn't final here: rebuild it as one continuous piece
+                why = d.note.removeprefix("invalid: ") if d.note else "the selector kept no story for this moment"
+                fb = story_fallback(by_id[clip["id"]], briefs[camp.name], d if d.segments else None, why)
+                if fb is None:
+                    stats["kept_old"] += 1
+                    stats["clips"].append((clip["id"], "unchanged", f"no story and no 15-25 s piece fits: {why}"))
+                    log.warning("clip %d: left unchanged (%s)", clip["id"], why)
+                    continue
+                d = fb
             r = rows[clip["id"]]
             fields = story_clip_fields(d, r, cfg, camp, energy_fn)
+            n_segs = len(loads(fields["segments_json"], []))
+            fallback = d.note.startswith("fallback")
             with db.tx():
-                db.execute(f"DELETE FROM posts WHERE clip_id = ? AND status NOT IN ({','.join('?' * len(POSTED))})",
-                           (clip["id"], *POSTED))
+                discard_posts(db, clip["id"], "rebuilt by rerender")
                 db.update("clips", clip["id"], status="selected", edit_style="story", hook=d.hook, caption=d.caption,
-                          hashtags_json=dumps(d.hashtags), ref_id=_ref_id(cfg, d.ref_id), selector=f"rerender/{selector}",
+                          hashtags_json=dumps(d.hashtags), ref_id=_ref_id(cfg, d.ref_id),
+                          selector=f"rerender/{selector}" + ("+fallback" if fallback else ""),
                           abs_start=r["media_offset"] + fields["start"], abs_end=r["media_offset"] + fields["end"],
-                          render_attempts=0, reject_reason=None, owner_state=None, **fields)
+                          render_attempts=0, reject_reason=None, owner_state=None, story_note=d.note or None, **fields)
             stats["rebuilt"] += 1
-            log.info("clip %d rebuilt as a %d-segment story: %r", clip["id"], len(loads(fields["segments_json"], [])), d.hook)
+            stats["fallback"] += int(fallback)
+            stats["clips"].append((clip["id"], f"{n_segs}-segment" + (" fallback" if fallback else " story"), d.note or ""))
+            log.info("clip %d rebuilt as a %d-segment %s: %r%s", clip["id"], n_segs, "fallback" if fallback else "story",
+                     d.hook, f" [{d.note}]" if d.note else "")
     return stats

@@ -277,3 +277,79 @@ def headline_problems(text: str, people: list[str], transcript: str = "", max_ch
     if any(visible_len(ln) > max_chars for ln in lines):
         probs.append(f"too long: must fit {max_lines} lines of ~{max_chars} characters")
     return probs
+
+
+# ---------------------------------------------------------------------------------------- Title Case
+WORDLIST_PATHS = ("/usr/share/dict/american-english", "/usr/share/dict/words")  # apt: wamerican
+KEEP_CAPS = {
+    "i", "i'm", "i've", "i'll", "i'd", "god", "tv", "ai", "usa", "us", "omg", "nba", "nfl", "america", "american",
+    "twitch", "youtube", "tiktok", "instagram", "discord", "christmas", "halloween", "mr", "mrs", "ms", "dr",
+    "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday", "january", "february", "march",
+    "april", "may", "june", "july", "august", "september", "october", "november", "december",
+}
+_dict_cache: Optional[tuple[frozenset, frozenset]] = None
+
+
+def english_words(paths: tuple[str, ...] = WORDLIST_PATHS) -> tuple[frozenset, frozenset]:
+    """(lowercase common words, capitalised proper nouns) from the system word list; empty if missing."""
+    global _dict_cache
+    if _dict_cache is None:
+        lower, proper = set(), set()
+        for p in paths:
+            try:
+                for line in Path(p).read_text(encoding="utf-8", errors="ignore").splitlines():
+                    w = line.strip()
+                    if w[:1].isupper():
+                        proper.add(w)
+                    elif w:
+                        lower.add(w)
+                break
+            except OSError:
+                continue
+        _dict_cache = (frozenset(lower), frozenset(proper))
+    return _dict_cache
+
+
+def is_title_case(text: str, min_frac: float = 0.6) -> bool:
+    toks = [t for t in _WORD.findall(text) if len(t) >= 2][1:]  # the first word is capitalised anyway
+    if len(toks) < 3:
+        return False
+    return sum(1 for t in toks if t[:1].isupper()) / len(toks) >= min_frac
+
+
+def normalize_case(text: str, people: list[str], transcript: str = "",
+                   words: Optional[tuple[frozenset, frozenset]] = None) -> str:
+    """Title Case -> sentence case ("Marlon Gets Scared By The Bottle" -> "Marlon gets scared by the bottle").
+
+    Only for Title Case headlines (in sentence case a capital is intentional).  A capitalised word is
+    lowercased when it is an ordinary English word (lowercase entry in the system word list) that is
+    not also a proper noun there (Lacy, Will, Mark stay capitalised and are still checked as names), not
+    in campaign.people, not always capitalised in the transcript, and not ALL CAPS emphasis.
+    """
+    if not is_title_case(text):
+        return text
+    lower, proper = words if words is not None else english_words()
+    if not lower:
+        return text
+    known = {p.lower() for name in people for p in re.split(r"[\s']+", name) if p}
+    tx_names = {t for t in _WORD.findall(transcript or "") if t[:1].isupper()} - \
+        {t.capitalize() for t in _WORD.findall(transcript or "") if t[:1].islower()}
+    first = True
+
+    def fix(m: re.Match) -> str:
+        nonlocal first
+        tok = m.group(0)
+        if first:
+            first = False
+            return tok
+        if not tok[:1].isupper() or (len(tok) >= 2 and tok.isupper()):
+            return tok
+        base = re.sub(r"['’]s$", "", tok)
+        bl = base.lower()
+        if bl in KEEP_CAPS or bl in known or base in tx_names:
+            return tok
+        if bl in COMMON_TITLE_WORDS or (bl in lower and base not in proper):
+            return tok[:1].lower() + tok[1:]
+        return tok
+
+    return _WORD.sub(fix, text)

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+import re
 import os
 import time
 from typing import Callable, Optional, Union
@@ -16,8 +17,8 @@ from ..story import (StorySegment, assign_zoom, refine, segments_to_json, story_
                      validate_segments)
 from ..transcribe import Segment, segments_from_json, slice_segments, words_in_range
 from .base import (BatchOutput, CampaignBrief, CandidateInfo, Decision, LLMProvider, OUTPUT_SCHEMA, build_prompt,
-                   enforce_quota, parse_output, validate_partial)
-from .heuristic import heuristic_decisions
+                   categorize, enforce_quota, parse_output, validate_partial)
+from .heuristic import heuristic_decisions, story_fallback
 
 STORY_ENERGY_HOP = 0.05
 
@@ -98,12 +99,15 @@ def llm_select(provider: LLMProvider, cands: list[CandidateInfo], briefs: dict[s
 
     Unparseable output or a failed call: the whole batch is retried once with the error fed back.
     Candidates whose decision breaks a rule are regenerated once (only those, with their problems
-    fed back); if they are still invalid they are dropped, the valid ones are kept.
+    fed back).  Story candidates still invalid after that become a single-segment clip in the same
+    style (``story_fallback``); others are dropped.  Every failure is logged with the rules it broke.
     """
     feedback: Optional[str] = None
     last_err: Optional[Exception] = None
     todo = list(cands)
     final: dict[int, Decision] = {}
+    raw_by_id: dict[int, Decision] = {}     # the selector's last invalid answer per candidate
+    reasons: dict[int, str] = {}            # why it was invalid, by rule category
     for attempt in range(2):
         prompt = build_prompt(todo, briefs, error_feedback=feedback, winners=winners, losers=losers,
                               style_context=style_context)
@@ -121,27 +125,40 @@ def llm_select(provider: LLMProvider, cands: list[CandidateInfo], briefs: dict[s
         result, failed, batch_problems = validate_partial(out, todo, briefs)
         if batch_problems:
             log.warning("%s attempt %d: %s", provider.name, attempt + 1, "; ".join(batch_problems)[:500])
+        for d in out.decisions:
+            if d.candidate_id in failed:
+                raw_by_id[d.candidate_id] = d
+        reasons.update({cid: categorize(probs) for cid, probs in failed.items()})
         for d in result:
             final[d.candidate_id] = d
+            reasons.pop(d.candidate_id, None)
         if not failed:
             break
-        problems = [x for probs in failed.values() for x in probs]
+        for cid, why in ((cid, reasons[cid]) for cid in failed):
+            log.warning("%s attempt %d: candidate %d invalid -> %s", provider.name, attempt + 1, cid, why)
         if attempt == 0:
-            log.warning("%s: %d candidate(s) broke rules, regenerating them once: %s", provider.name, len(failed),
-                        "; ".join(problems)[:500])
+            problems = [x for probs in failed.values() for x in probs]
             todo = [c for c in todo if c.id in failed]
             feedback = "; ".join(problems[:30]) + ". Answer again for ONLY these candidate_ids: " + \
                 ", ".join(str(i) for i in failed)
             last_err = SelectionError(feedback)
             continue
-        log.warning("%s: dropping %d candidate(s) still invalid after regeneration: %s", provider.name, len(failed),
-                    "; ".join(problems)[:500])
-        for cid in failed:
-            final[cid] = Decision(candidate_id=cid, keep=False)
-    if not final:
+    if not final and not raw_by_id:
         raise SelectionError(f"{provider.name} failed twice: {last_err}")
-    for c in cands:  # parse failure on the regeneration round: drop what was being regenerated
-        final.setdefault(c.id, Decision(candidate_id=c.id, keep=False))
+    by_id = {c.id: c for c in cands}
+    for c in cands:
+        if c.id in final:
+            continue
+        if c.id in reasons:  # still invalid after regeneration (or the regeneration call failed)
+            fb = story_fallback(c, briefs[c.campaign], raw_by_id.get(c.id), reasons[c.id]) if c.is_story else None
+            if fb is not None:
+                log.warning("%s: candidate %d -> single-segment fallback (%s)", provider.name, c.id, reasons[c.id])
+                final[c.id] = fb
+                continue
+            log.warning("%s: candidate %d dropped: %s", provider.name, c.id, reasons[c.id])
+            final[c.id] = Decision(candidate_id=c.id, keep=False, note=f"invalid: {reasons[c.id]}"[:1000])
+        else:
+            final[c.id] = Decision(candidate_id=c.id, keep=False)
     return enforce_quota([final[c.id] for c in cands], cands, briefs)
 
 
@@ -162,7 +179,7 @@ def refine_story(segs: list[StorySegment], media_path: str, words, win: tuple[fl
     except Exception as e:  # energy is an optimisation; words still snap the cuts
         log.warning("story edge energy unavailable for %s: %s", media_path, e)
     out = refine(segs, words, energy, STORY_ENERGY_HOP, offset, win)
-    if validate_segments(out, win[0], win[1], min_s, max_s):
+    if validate_segments(out, win[0], win[1], min_s, max_s, min_segments=min(2, len(segs))):
         lo, _ = story_range(min_s, max_s)
         log.info("refined story invalid (total %.1fs, min %.1fs); keeping the selector's cuts", total_length(out), lo)
         out = [StorySegment(s.start, s.end, s.role) for s in segs]
@@ -257,11 +274,88 @@ def choose(db: Database, cfg: AppConfig, cands: list[CandidateInfo], briefs: dic
     return decisions, selector
 
 
+def apply_decisions(db: Database, cfg: AppConfig, decisions: list[Decision], cands: list[CandidateInfo], row_by_id: dict,
+                    selector: str, batch_id: int, energy_fn: Callable = media.rms_series) -> dict:
+    """Create clips for kept decisions; drop the rest, except quota-deferred ones (they stay ready)."""
+    stats = {"kept": 0, "dropped": 0, "deferred": 0, "fallback": 0}
+    cmap = {c.id: c for c in cands}
+    for d in decisions:
+        r = row_by_id[d.candidate_id]
+        if d.deferred:
+            db.update("candidates", r["id"], status="ready", error="deferred: daily clip quota")
+            stats["deferred"] += 1
+            continue
+        if not d.keep:
+            db.update("candidates", r["id"], status="dropped", batch_id=batch_id, error=(d.note or None))
+            stats["dropped"] += 1
+            continue
+        if cmap[r["id"]].is_story and d.segments:
+            camp = cfg.campaign(cmap[r["id"]].campaign)
+            fields = story_clip_fields(d, r, cfg, camp, energy_fn)
+        else:
+            segs = segments_from_json(r["transcript_json"])
+            words = words_in_range(segs, d.start, d.end)
+            fields = {"start": d.start, "end": d.end, "transcript_text": " ".join(w.text for w in words),
+                      "word_count": len(words)}
+        fallback = d.note.startswith("fallback")
+        stats["fallback"] += int(fallback)
+        with db.tx():
+            db.insert(
+                "clips", campaign_id=r["campaign_id"], candidate_id=r["id"], source_key=r["source_key"],
+                media_path=r["media_path"], abs_start=r["media_offset"] + fields["start"],
+                abs_end=r["media_offset"] + fields["end"], edit_style=r["edit_style"], hook=d.hook, caption=d.caption,
+                hashtags_json=dumps(d.hashtags), selector=selector + ("+fallback" if fallback else ""),
+                ref_id=_ref_id(cfg, d.ref_id), story_note=d.note or None, **fields,
+            )
+            db.update("candidates", r["id"], status="selected", batch_id=batch_id, error=None)
+        stats["kept"] += 1
+        log.info("selected candidate %d (%s) %.1f-%.1f hook=%r%s", r["id"], cmap[r["id"]].campaign, fields["start"],
+                 fields["end"], d.hook, f" [{d.note}]" if d.note else "")
+    return stats
+
+
+def funnel(db: Database, source_key: str) -> dict:
+    """Counts per stage for one source: detected -> selected -> gated -> rendered."""
+    cands = {r["status"]: r["n"] for r in db.all(
+        "SELECT status, COUNT(*) AS n FROM candidates WHERE source_key = ? GROUP BY status", (source_key,))}
+    clips = {r["status"]: r["n"] for r in db.all(
+        "SELECT status, COUNT(*) AS n FROM clips WHERE source_key = ? AND COALESCE(reject_reason, '') NOT LIKE 'discarded%' "
+        "GROUP BY status", (source_key,))}
+    gate_rej = db.all("SELECT reject_reason FROM clips WHERE source_key = ? AND status = 'rejected' "
+                      "AND COALESCE(reject_reason, '') NOT LIKE 'discarded%' AND COALESCE(owner_state, '') != 'rejected'",
+                      (source_key,))
+    reasons: dict[str, int] = {}
+    for r in gate_rej:
+        key = re.split(r"[ (:]", (r["reject_reason"] or "?").replace("moment already clipped", "max_reposts"), 1)[0]
+        key = "max_reposts" if "max_reposts" in (r["reject_reason"] or "") else key
+        reasons[key] = reasons.get(key, 0) + 1
+    detected = sum(n for st, n in cands.items() if st != "superseded")
+    selected = sum(clips.values())
+    gated = sum(clips.get(st, 0) for st in ("approved", "rendering", "rendered", "failed"))
+    return {"detected": detected, "waiting": cands.get("ready", 0) + cands.get("new", 0) + cands.get("hold", 0),
+            "selector_dropped": cands.get("dropped", 0), "selected": selected,
+            "fallback": int(db.scalar("SELECT COUNT(*) FROM clips WHERE source_key = ? AND story_note LIKE 'fallback%' "
+                                      "AND COALESCE(reject_reason, '') NOT LIKE 'discarded%'", (source_key,)) or 0),
+            "gate_pending": clips.get("selected", 0), "gated": gated, "gate_rejected": reasons,
+            "owner_rejected": int(db.scalar("SELECT COUNT(*) FROM clips WHERE source_key = ? AND owner_state = 'rejected'",
+                                            (source_key,)) or 0),
+            "rendered": clips.get("rendered", 0)}
+
+
+def funnel_line(db: Database, source_key: str) -> str:
+    f = funnel(db, source_key)
+    rej = ", ".join(f"{n} {k}" for k, n in sorted(f["gate_rejected"].items())) or "0"
+    return (f"{source_key}: detected {f['detected']} ({f['waiting']} waiting) -> selected {f['selected']} "
+            f"({f['selector_dropped']} dropped by selector, {f['fallback']} fallback) -> gated {f['gated']} "
+            f"(rejected: {rej}; {f['gate_pending']} not gated yet) -> rendered {f['rendered']}"
+            + (f" ({f['owner_rejected']} rejected by you)" if f["owner_rejected"] else ""))
+
+
 def run_selection(db: Database, cfg: AppConfig, provider_factory: ProviderFactory = make_provider,
                   now: Optional[float] = None, energy_fn: Callable = media.rms_series) -> dict:
     """Select from all 'ready' candidates. Returns stats."""
     now = now or time.time()
-    stats = {"candidates": 0, "kept": 0, "dropped": 0, "selector": None}
+    stats = {"candidates": 0, "kept": 0, "dropped": 0, "deferred": 0, "fallback": 0, "selector": None}
     camp_rows = {r["id"]: r for r in db.all("SELECT id, name FROM campaigns WHERE active = 1")}
     rows = db.all("SELECT * FROM candidates WHERE status = 'ready' ORDER BY score DESC, id ASC")
     cands: list[CandidateInfo] = []
@@ -284,6 +378,8 @@ def run_selection(db: Database, cfg: AppConfig, provider_factory: ProviderFactor
         is_story = r["edit_style"] == "story"
         if is_story and sum(1 for c in cands if c.is_story) >= cfg.llm.max_story_batch:
             continue  # story prompts are ~4k chars each; the rest wait for the next batch
+        if sum(1 for c in cands if c.campaign == camp.name) >= 2 * briefs[camp.name].remaining_today:
+            continue  # enough to fill today's quota with spares; the rest are judged on a later day
         cands.append(candidate_info(r, camp))
         row_by_id[r["id"]] = r
     db.kv_set("select:last_batch_at", now)
@@ -293,30 +389,7 @@ def run_selection(db: Database, cfg: AppConfig, provider_factory: ProviderFactor
     decisions, selector = choose(db, cfg, cands, briefs, provider_factory, now)
     stats["selector"] = selector
     stats["candidates"] = len(cands)
-    cmap = {c.id: c for c in cands}
-    for d in decisions:
-        r = row_by_id[d.candidate_id]
-        if not d.keep:
-            db.update("candidates", r["id"], status="dropped", batch_id=batch_id)
-            stats["dropped"] += 1
-            continue
-        if cmap[r["id"]].is_story and d.segments:
-            camp = cfg.campaign(cmap[r["id"]].campaign)
-            fields = story_clip_fields(d, r, cfg, camp, energy_fn)
-        else:
-            segs = segments_from_json(r["transcript_json"])
-            words = words_in_range(segs, d.start, d.end)
-            fields = {"start": d.start, "end": d.end, "transcript_text": " ".join(w.text for w in words),
-                      "word_count": len(words)}
-        with db.tx():
-            db.insert(
-                "clips", campaign_id=r["campaign_id"], candidate_id=r["id"], source_key=r["source_key"],
-                media_path=r["media_path"], abs_start=r["media_offset"] + fields["start"],
-                abs_end=r["media_offset"] + fields["end"], edit_style=r["edit_style"], hook=d.hook, caption=d.caption,
-                hashtags_json=dumps(d.hashtags), selector=selector, ref_id=_ref_id(cfg, d.ref_id), **fields,
-            )
-            db.update("candidates", r["id"], status="selected", batch_id=batch_id)
-        stats["kept"] += 1
-        log.info("selected candidate %d (%s) %.1f-%.1f hook=%r", r["id"], cmap[r["id"]].campaign, fields["start"],
-                 fields["end"], d.hook)
+    stats.update(apply_decisions(db, cfg, decisions, cands, row_by_id, selector, batch_id, energy_fn))
+    for source_key in sorted({r["source_key"] for r in row_by_id.values()}):
+        log.info("funnel %s", funnel_line(db, source_key))
     return stats

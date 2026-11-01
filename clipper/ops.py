@@ -15,7 +15,7 @@ from .timeutil import in_any_window
 
 log = logging.getLogger(__name__)
 
-FINAL_POST_STATES = ("published", "handoff_sent", "failed", "cancelled")
+FINAL_POST_STATES = ("published", "handoff_sent", "failed", "cancelled", "discarded")
 
 
 def disk_usage_pct(path: Path) -> float:
@@ -136,7 +136,7 @@ def hygiene(db: Database, cfg: AppConfig, now: Optional[float] = None) -> int:
     cutoff = now - cfg.ops.keep_rendered_days * 86400
     removed = 0
     rows = db.all("SELECT id, render_path, rendered_at FROM clips WHERE render_path IS NOT NULL AND files_deleted_at IS NULL "
-                  "AND rendered_at < ?", (cutoff,))
+                  "AND rendered_at < ? AND COALESCE(owner_state, '') NOT IN ('pending', 'regen', 'rerender')", (cutoff,))
     marks = ",".join("?" for _ in FINAL_POST_STATES)
     for r in rows:
         open_posts = db.scalar(f"SELECT COUNT(*) FROM posts WHERE clip_id = ? AND status NOT IN ({marks})",

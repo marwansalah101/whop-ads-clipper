@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import re
+from typing import Optional
 
 from ..headline import headline_problems
 from ..story import heuristic_story, quote_headline
@@ -111,6 +112,56 @@ def heuristic_story_decision(c: CandidateInfo, b: CampaignBrief) -> Decision:
     return Decision(candidate_id=c.id, keep=True, start=segs[0].start, end=segs[-1].end,
                     hook=story_headline(c, b, spoken), caption=make_caption(c, b), hashtags=make_hashtags(b),
                     segments=[SegmentOut(start=s.start, end=s.end, role=s.role) for s in segs])
+
+
+SAFE_HEADLINES = {
+    "live_twitch": ("Here is how this moment played out on stream 😳", "This is exactly how it went down on stream 😭"),
+    "file": ("Here is how this whole conversation played out 😳", "This is exactly how the whole thing went down 😭"),
+}
+
+
+def story_fallback(c: CandidateInfo, b: CampaignBrief, d: Optional[Decision], reason: str) -> Optional[Decision]:
+    """The selector's answer stayed invalid after one regeneration.
+
+    1. Its segments still make a valid story (only the headline/caption broke a rule): keep the story
+       and use a rule-following headline/caption.
+    2. Otherwise one continuous 15-25 s piece in the same headline style.  It ends on the selector's
+       payoff when it gave one (so its headline still fits); otherwise it
+    is the stretch with the most speech around the peak.  The selector's headline, caption and hashtags
+    are kept only if each passes the rules on its own; otherwise rule-following fallbacks are used.
+    None when no piece of at least the campaign minimum exists.
+    """
+    from ..story import best_single_window
+    from .base import check_decision
+
+    words = [w for s in c.segments for w in s.words]
+    end_at = None
+    if d is not None and d.segments:
+        last_end = max(x.end for x in d.segments)
+        if c.win_start < last_end <= c.win_end + 0.05:
+            end_at = min(last_end, c.win_end)
+    plans: list[tuple[list[SegmentOut], str]] = []
+    if d is not None and len(d.segments) >= 2:  # the story may be fine and only the words broke a rule
+        plans.append((list(d.segments), f"fallback: rule-following headline/caption ({reason})"))
+    seg = best_single_window(c.win_start, c.win_end, words, b.min_s, b.max_s, end_at=end_at, peak=c.peak_t)
+    if seg is not None:
+        plans.append(([SegmentOut(start=seg.start, end=seg.end, role="payoff")], f"fallback: single segment ({reason})"))
+    for segments, note in plans:
+        lo, hi = min(x.start for x in segments), max(x.end for x in segments)
+        spoken = " ".join(w.text for w in words if lo <= w.start and w.end <= hi
+                          and any(x.start <= w.start and w.end <= x.end for x in segments))
+        base = Decision(candidate_id=c.id, keep=True, start=lo, end=hi, segments=segments,
+                        ref_id=(d.ref_id if d else ""), note=note[:1000])
+        hooks = ([d.hook] if d and d.hook else []) + [story_headline(c, b, spoken)] + \
+            list(SAFE_HEADLINES["live_twitch" if c.source_mode == "live_twitch" else "file"])
+        captions = ([(d.caption, list(d.hashtags))] if d and d.caption else []) + [(make_caption(c, b), make_hashtags(b))]
+        for hook in dict.fromkeys(hooks):
+            for caption, tags in captions:
+                nd, probs = check_decision(base.model_copy(update={"hook": hook, "caption": caption, "hashtags": tags}),
+                                           c, b)
+                if nd is not None and not probs:
+                    return nd
+    return None
 
 
 def heuristic_decisions(cands: list[CandidateInfo], briefs: dict[str, CampaignBrief]) -> list[Decision]:

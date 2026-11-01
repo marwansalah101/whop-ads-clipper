@@ -444,3 +444,39 @@ stage and warns above 1.4 GiB.
   * "Never invent names": every Title-case word in the headline (including the first, where names usually sit)
     must appear in `campaign.people`, in the transcript, the streamer's channel name (live), or a small common-word
     allowlist. Quote headlines are exempt (they repeat what was said).
+
+
+## 13. Story fallback, reanalyze, long-VOD density (2026-11-04)
+
+Diagnosis of the first `rerender` (1 of 4 rebuilt) and of a 3 h VOD giving 5 clips:
+* **Title Case headlines were rejected as invented names.** Every capitalised word had to be in `people`, the
+  transcript or a short list, so "Marlon Gets Scared By Flying Water Bottle" failed on "Gets", "By", "Flying". Fixed
+  by asking for sentence case and by lowercasing ordinary words in Title Case headlines. A word is ordinary when the
+  system word list (`wamerican`, `/usr/share/dict/american-english`) has it in lowercase and *not* as a proper noun,
+  so Lacy, Will or Mark keep their capital and are still checked as names. Common function words ("It") override
+  the proper-noun entry.
+* **Segment totals:** LLMs add segment lengths badly, and a total 0.3 s outside 15–25 s dropped the candidate. Small
+  slips are now repaired (trim the setup and middles, never the payoff; grow at most 2 s past the payoff, 3 s before
+  the setup, 2 s per gap). Bigger misses are not "repaired" into footage the selector never chose.
+* **"No valid story" also covered caption failures** (disclosure line, mentions, hashtags). Failures are now
+  categorised (story / headline / caption) and logged per candidate in full.
+* **Fallback order:** a valid story whose words broke a rule keeps its cuts with a rule-following headline/caption;
+  otherwise one continuous 15–25 s piece (ending on the selector's payoff, else the stretch with the most speech
+  around the peak). In normal selection an explicit `keep: false` is still a drop; in `rerender` the clip already
+  exists, so it falls back too.
+* **The daily quota dropped candidates forever.** The prompt said "keep at most remaining_today" and `enforce_quota`
+  marked the rest `dropped`; dropped moments were then never re-proposed. Quota overflow is now `deferred` (stays
+  `ready` for another day) and the prompt only asks for quality. Moments the selector itself dropped stay blocked,
+  so the daily top-up doesn't pay for the same LLM verdict again; `reanalyze` frees them.
+* **Candidate count was capped at `max_variants` (12)** regardless of length. Headline campaigns now target
+  ceil(duration / `candidate_every_min`) (8 min: 23 for 3 h). Each 8-minute stretch first gets its best moment,
+  dead stretches (no words nearby and below-average signal) are skipped, and the rest of the budget goes to the
+  strongest moments overall.
+* **Funnel order:** the gate runs before render, so the logged funnel is detected → selected → gated → rendered.
+* **Queue purge:** renders made before `render_style` existed (v5) are all pre-headline, so a NULL style counts as
+  old only when the campaign now uses headline. Discarded queue rows are kept (status `discarded`) and revived by
+  `approval.queue_posts` (upsert), because `posts` is UNIQUE(clip_id, platform).
+* **`reanalyze` and the running worker:** the CLI builds a Worker with `startup=False` so it doesn't run the
+  service's crash recovery (which would reset in-flight renders/downloads). New candidates are created as `hold`,
+  so the worker's own selection never picks them while the CLI is selecting. Clips mid-render are left alone.
+* **Hygiene:** `discarded` counts as a final post state; clips waiting for approval keep their render file.

@@ -205,7 +205,7 @@ def _story_dec(cid, hook):
                          {"start": 95, "end": 100, "role": "payoff"}]}
 
 
-def test_story_selection_regenerates_failing_candidate_once_then_drops():
+def test_story_selection_regenerates_failing_candidate_once_then_falls_back():
     brief = CampaignBrief("c", 10, 60, ["#Tag"], [], [], 5, people=["Marlon"])
     good = _story_dec(1, "Marlon screams as a bottle flies at his screen 😭")
     bad = _story_dec(2, "You won't believe what happens next")
@@ -213,7 +213,9 @@ def test_story_selection_regenerates_failing_candidate_once_then_drops():
     ds = {d.candidate_id: d for d in llm_select(p, [_story_cand(1), _story_cand(2)], {"c": brief})}
     assert ds[1].keep and ds[1].ref_id == "ref1" and len(ds[1].segments) == 3
     assert ds[1].start == 70 and ds[1].end == 100
-    assert not ds[2].keep
+    # still a vague headline after regeneration: the (valid) story is kept with a rule-following headline
+    assert ds[2].keep and len(ds[2].segments) == 3 and "you won't believe" not in ds[2].hook.lower()
+    assert ds[2].note.startswith("fallback: rule-following headline") and "vague hook" in ds[2].note
     assert len(p.prompts) == 2 and '"candidate_id": 2' in p.prompts[1] and '"candidate_id": 1' not in p.prompts[1]
     assert "intensity" in p.prompts[0] and "HEADLINE" in p.prompts[0]
 
@@ -285,7 +287,8 @@ def test_rerender_never_reposts_published_clips(db, tmp_path, video60):
         assert db.scalar("SELECT COUNT(*) FROM posts WHERE clip_id = ?", (clips[name],)) == 1
     row = db.one("SELECT * FROM clips WHERE id = ?", (clips["queued"],))
     assert row["status"] == "selected" and row["edit_style"] == "story" and row["segments_json"]
-    assert db.scalar("SELECT COUNT(*) FROM posts WHERE clip_id = ?", (clips["queued"],)) == 0  # re-queued after render
+    # out of the ready queue until the new render is approved/queued again
+    assert [r["status"] for r in db.all("SELECT status FROM posts WHERE clip_id = ?", (clips["queued"],))] == ["discarded"]
 
 
 def test_captions_config_accepts_yaml_booleans():

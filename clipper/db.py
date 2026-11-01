@@ -16,7 +16,7 @@ from typing import Any, Iterable, Iterator, Optional
 
 log = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 
 MIGRATIONS = [("posts", "public_at", "REAL"), ("posts", "live_at", "REAL"), ("posts", "submit_state", "TEXT"),
               ("posts", "submit_reminded_at", "REAL"), ("posts", "removed_at", "REAL"),
@@ -24,7 +24,9 @@ MIGRATIONS = [("posts", "public_at", "REAL"), ("posts", "live_at", "REAL"), ("po
               # v5: story edits (headline style)
               ("clips", "segments_json", "TEXT"), ("clips", "ref_id", "TEXT"), ("clips", "render_style", "TEXT"),
               # v6: owner approval before posting
-              ("clips", "owner_state", "TEXT"), ("clips", "owner_at", "REAL")]
+              ("clips", "owner_state", "TEXT"), ("clips", "owner_at", "REAL"),
+              # v7: why a story was repaired / fell back
+              ("clips", "story_note", "TEXT")]
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
@@ -110,6 +112,7 @@ CREATE TABLE IF NOT EXISTS clips (
     render_style TEXT,                  -- layout the current render_path was made with
     owner_state TEXT,                   -- NULL (not needed) | pending | approved | rejected | regen
     owner_at REAL,
+    story_note TEXT,                    -- repaired / fallback reason (which rules the selector broke)
     created_at REAL NOT NULL,
     updated_at REAL NOT NULL
 );
@@ -119,7 +122,7 @@ CREATE TABLE IF NOT EXISTS posts (
     id INTEGER PRIMARY KEY,
     clip_id INTEGER NOT NULL REFERENCES clips(id),
     platform TEXT NOT NULL,
-    status TEXT NOT NULL DEFAULT 'queued', -- queued|publishing|pending_public|published|handoff_sent|failed|cancelled
+    status TEXT NOT NULL DEFAULT 'queued', -- queued|publishing|pending_public|published|handoff_sent|failed|cancelled|discarded
     external_id TEXT,
     url TEXT,
     attempts INTEGER NOT NULL DEFAULT 0,

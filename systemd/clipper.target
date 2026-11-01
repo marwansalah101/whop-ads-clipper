@@ -1,0 +1,6 @@
+[Unit]
+Description=clipper pipeline (capture, worker, poster, bot)
+Wants=clipper-capture.service clipper-worker.service clipper-poster.service clipper-bot.service
+
+[Install]
+WantedBy=multi-user.target

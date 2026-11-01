@@ -1,0 +1,33 @@
+[Unit]
+Description=clipper platform posting, Instagram file server/tunnel, tracking
+After=network-online.target
+Wants=network-online.target
+PartOf=clipper.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=@USER@
+Group=@USER@
+WorkingDirectory=@DIR@
+EnvironmentFile=@DIR@/.env
+Environment=PATH=@DIR@/.venv/bin:/usr/local/bin:/usr/bin:/bin
+Environment=PYTHONUNBUFFERED=1
+Environment=HOME=@HOME@
+ExecStart=@DIR@/.venv/bin/python -m clipper -c @DIR@/config.yaml poster
+Restart=always
+RestartSec=15
+# exit code 2 = missing/invalid config or credentials: fix it instead of restart-looping
+RestartPreventExitStatus=2
+TimeoutStopSec=30
+KillMode=mixed
+Nice=0
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=clipper-poster
+
+[Install]
+WantedBy=clipper.target

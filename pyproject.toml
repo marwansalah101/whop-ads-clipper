@@ -1,0 +1,10 @@
+[project]
+name = "clipper"
+version = "1.0.0"
+description = "Automated clipping pipeline for paid clipping campaigns"
+requires-python = ">=3.12"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+markers = ["slow: renders real video with ffmpeg"]

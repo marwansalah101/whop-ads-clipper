@@ -47,27 +47,36 @@ primary sources it is marked **unverified** and the code avoids depending on it.
 * **Decision:** submission stays manual. After each publish, the bot sends the campaign URL and the
   post URL with a **Submitted** button. Nothing in this repo talks to Whop.
 
-## 3. Resource estimate (Ampere A1, 2 OCPU = 2 Neoverse-N1 cores, 12 GB RAM)
+## 3. Resource estimate (AWS EC2 t4g.small: 2 Graviton2 vCPU, 2 GiB RAM + 4 GiB swap)
 
-These are estimates. Run `python -m clipper bench` on the box to measure the real numbers.
+The target is now a 2 GiB machine, so memory, not CPU, is the binding constraint. See §6 for how
+the code keeps inside it. Run `python -m clipper bench` on the box: it prints the peak RSS of every
+stage and warns above 1.4 GiB.
 
-| Work | CPU | RAM | Notes |
+| Work | CPU | Peak RSS | Notes |
 |---|---|---|---|
-| faster-whisper `base.en` int8, 2 threads | about 6–10× realtime | 350–600 MB while loaded | 60 s live window ≈ 6–10 s; 1 h podcast ≈ 6–10 min (once per source) |
-| ffmpeg render 1080×1920, libx264 veryfast, `-threads 2` | 15–25 fps with blur/ASS/loudnorm | 300–600 MB | 45 s clip ≈ 60–90 s wall |
-| PySceneDetect (auto-downscale) | decode-bound, about 150–250 fps | about 300 MB | 1 h 1080p30 source ≈ 7–12 min, once per source |
-| Live capture per streamer (streamlink + ffmpeg `-c copy`) | 2–5 % of a core | 100–150 MB | plus about 1 s of ffmpeg every 10 s for audio RMS |
-| IRC chat + spike detector | negligible | < 50 MB | |
-| `codex exec` call | short burst | 100–250 MB | every 30 min |
+| faster-whisper `base.en` int8, 2 threads, separate process per job | about 6–10× realtime | 400–600 MB (estimate, see §6) | released when the job's process exits |
+| ffmpeg render 1080×1920, libx264 veryfast, `-threads 2` | 15–25 fps | **about 405–430 MB measured** (x86; similar on ARM) | 45 s clip ≈ 60–90 s on Graviton2 |
+| PySceneDetect (auto-downscale) | decode-bound | **about 136 MB measured** | once per source |
+| Worker / bot / capture / poster Python processes, idle | – | **37–53 MB each measured** | |
+| Live capture per streamer (streamlink + ffmpeg `-c copy`) | 2–5 % of a core | 80–120 MB | streamlink ring buffer cut to 8 MB |
+| `codex exec` call | short burst | 100–250 MB | inside the worker cgroup, never while whisper or a render runs |
 
-* **Peak RAM** with renders, transcription and LLM calls serialised in one worker, plus 2 live
-  captures: **about 2–3 GB of 12 GB**.
-* **Throughput ceiling:** about 30–40 clips per hour if the worker is busy all the time. Real demand
-  with 2 campaigns at `max_clips_per_day` ≤ 12 is about 24 renders a day, which is under one CPU-hour.
-  The worker runs at `Nice=10` so live capture always wins when they compete.
-* **Disk:** a 15-minute buffer of a 720p60 Twitch stream is about 0.6–0.9 GB per streamer, with a hard
-  cap set by `live.buffer_max_mb`. The free tier gives 200 GB of block volume in total, and the default
-  boot volume (about 47 GB) is enough if rendered files are cleaned after 7 days.
+* **Worker peak:** one heavy job plus the Python process, about 500–650 MB, under the 1400 M cap.
+* **Whole box:** Ubuntu 24.04 with snapd and the SSM agent uses about 250–350 MB. The services at idle add
+  about 200 MB, plus capture. A render or whisper job adds about 0.5 GB on top. That fits in 2 GiB,
+  with the 4 GiB swap file as a safety margin, not as working memory.
+* **CPU credits:**
+  * t4g.small earns 24 credits an hour (a 20 % baseline per vCPU) and can bank up to 576.
+  * Expected daily use is about 300 credits:
+    * 24 renders at about 1.5 min on both vCPUs ≈ 72
+    * one 1-hour source (transcription + scene detection) ≈ 40
+    * 2 live captures ≈ 150
+    * whisper runs on live windows ≈ 10
+  * That is below what the instance earns, so bursts are paid from the bank. The default "unlimited"
+    mode only bills extra when the 24-hour average is above baseline.
+* **Disk:** a 15-minute 720p60 buffer is about 0.6–0.9 GB per streamer (hard cap `live.buffer_max_mb`).
+  Use a 30 GB gp3 root volume; the swap file takes 4 GB of it.
 
 ## 4. Other findings that affect production use (read these)
 
@@ -91,10 +100,12 @@ These are estimates. Run `python -m clipper bench` on the box to measure the rea
    tokens last 60 days and can only be refreshed after they are at least 24 hours old.
    Media-level `plays` was replaced by **`views`**. The code asks for `views` and falls back to `plays`.
    `follower_demographics` (country split) needs at least 100 followers.
-5. **Oracle Always Free reclaims idle instances:** if the 95th-percentile CPU, network and (on A1)
-   memory use all stay under 20 % for 7 days, Oracle may stop the instance. This pipeline is often
-   idle, so **upgrade the tenancy to Pay-As-You-Go**. Always-Free resources stay free and
-   reclamation stops. The alternative is to accept the risk.
+5. **Host:** the target is AWS EC2 **t4g.small** (§3, §6). It costs about $0.0168/h on demand in us-east-1,
+   about $12/month, plus gp3 storage and the public IPv4 address. The t4g free trial ended on 31 Dec 2024.
+   *Other hosts:* any ARM64 or x86-64 Ubuntu 24.04 machine with at least 2 GiB RAM works. On hosts with
+   more RAM you can raise the systemd `MemoryMax` values. Oracle Cloud's Always Free A1 (up to 4 OCPU /
+   24 GB) also works, but it reclaims instances that stay idle for 7 days unless the account is
+   Pay-As-You-Go.
 6. **Target OS is Ubuntu 24.04 LTS (ARM64).** It ships Python 3.12 (system `python3`) and ffmpeg 6.1.1
    with libass, so `install.sh` uses only the Ubuntu archive (no PPAs). Tests run on 3.12, and the
    development ffmpeg is 6.1.1, the same as the target.
@@ -133,3 +144,46 @@ These are estimates. Run `python -m clipper bench` on the box to measure the rea
 * **LLM chain:** the default is `codex_exec → heuristic`. `anthropic_api` runs only when it is listed
   in `llm.chain`, `llm.anthropic.enabled: true` **and** `ANTHROPIC_API_KEY` is set. It is never in
   the default chain.
+
+## 6. Low-memory target (2026-11-01): t4g.small, 2 GiB RAM + 4 GiB swap
+
+* **Measured in the sandbox** (x86, ffmpeg 6.1.1, Python 3.12; Graviton2 should be within about 10 %):
+  * the render ffmpeg peaks at **405–430 MB**. Adding decoder `-threads 2` saved about 20 MB, and
+    lowering `rc-lookahead` made no difference.
+  * PySceneDetect: **136 MB**.
+  * Idle worker: 49 MB; bot: 37 MB; capture: 49 MB; poster with the Google client: about 53 MB.
+* **Whisper** (couldn't be measured here because Hugging Face is blocked from the sandbox): the
+  faster-whisper README reports 1,477 MB for `small` int8 with beam 5 on 13 minutes of audio. `base.en`
+  is about a third of that size, and clipper uses beam 1 with 10-minute chunks, so I expect
+  **400–600 MB**. `bench` measures it.
+* **Two problems found and fixed:**
+  1. The audio RMS pass loaded a whole source into memory as float64. A 2-hour podcast would have
+     needed about 1 GB. It now streams in blocks, so memory stays at a few MB.
+  2. faster-whisper decodes the whole audio file into RAM: about 230 MB per hour of 16 kHz audio,
+     before the model. Long sources are now transcribed in 10-minute chunks (`transcribe.chunk_s`),
+     one model load per job.
+* **Isolation:**
+  * Whisper runs in a **separate Python process per job**. When the job finishes the process exits, so the
+    model and audio buffers go back to the OS. In-process `del` plus `gc.collect()` can't guarantee
+    that because of malloc arenas.
+  * Whisper, scene detection and renders all take a single **heavy-job lock**: a file lock on
+    `data/heavy.lock`, re-entrant within a process. They never overlap, even if `bench` runs while
+    the worker is up.
+* **systemd (cgroup v2):**
+  * `MemoryMax`: worker 1400M, capture 300M, poster 200M, bot 200M. `MemoryHigh` is set about 10 %
+    lower, so the kernel starts reclaiming before the hard limit.
+  * At the limit the kernel reclaims and swaps that cgroup's pages before it OOM-kills, and
+    `Restart=always` brings a killed service back.
+  * `MALLOC_ARENA_MAX=2` reduces glibc heap growth in long-running Python processes.
+* **Capture at 300M:**
+  * One streamer uses about 150–190 MB.
+  * Two streamers use about 270–320 MB at peak, while a window is being cut. That's at the limit.
+  * Mitigations: streamlink `--ringbuffer-size 8M` and `--stream-segment-threads 1` (config
+    `live.ringbuffer_mb`). If journald shows capture being OOM-killed, raise `MemoryMax` for capture
+    to 400M or watch one streamer.
+* **Poster at 200M:**
+  * About 100–150 MB with a **quick** Cloudflare tunnel, because the cloudflared process (about
+    30–40 MB) runs inside the poster's cgroup.
+  * A named tunnel runs as its own `cloudflared` service and isn't counted.
+* **Swap:** `install.sh` creates a 4 GiB `/swapfile` if the box has less than 3.5 GiB of swap, and sets
+  `vm.swappiness=10`, so swap is used under pressure, not routinely.

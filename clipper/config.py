@@ -209,6 +209,11 @@ class TranscribeCfg(_Base):
     threads: int = 2
     language: str = "en"
     vad_filter: bool = True
+    # subprocess: load the model in a fresh process per job, freed on exit (low-memory default).
+    # inprocess: load per job in the worker and release afterwards.
+    isolation: Literal["subprocess", "inprocess"] = "subprocess"
+    chunk_s: float = Field(default=600.0, ge=60)   # long media is transcribed in chunks (bounds audio RAM)
+    timeout_s: int = 7200
 
 
 class CodexCfg(_Base):
@@ -311,6 +316,7 @@ class LiveCfg(_Base):
     merge_s: float = 45.0
     max_per_hour: int = 6
     min_coverage: float = 0.8
+    ringbuffer_mb: int = Field(default=8, ge=1)   # streamlink --ringbuffer-size (memory per streamer)
     offline_grace_polls: int = 2
     streamlink_args: list[str] = Field(default_factory=list)
     irc_host: str = "irc.chat.twitch.tv"

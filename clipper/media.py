@@ -6,6 +6,7 @@ import logging
 import re
 import shutil
 import subprocess
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional, Sequence
@@ -120,15 +121,52 @@ def pcm_mono(src: str | Path, start: Optional[float] = None, dur: Optional[float
 
 
 def rms_series(src: str | Path, hop_s: float = 0.5, start: Optional[float] = None, dur: Optional[float] = None,
-               rate: int = 8000) -> np.ndarray:
-    """RMS amplitude per ``hop_s`` window (linear, 0..1)."""
-    pcm = pcm_mono(src, start=start, dur=dur, rate=rate)
+               rate: int = 8000, timeout: float = 7200) -> np.ndarray:
+    """RMS amplitude per ``hop_s`` window (linear, 0..1).
+
+    Streams ffmpeg's PCM output block by block, so memory stays O(number of hops) even for
+    multi-hour sources (a 2 h podcast decoded at once would need ~1 GB as float64).
+    """
+    cmd = [FFMPEG, "-nostdin", "-hide_banner", "-loglevel", "error"]
+    cmd += _ss_args(start, dur)
+    cmd += ["-i", str(src)]
+    if dur:
+        cmd += ["-t", f"{dur:.3f}"]
+    cmd += ["-vn", "-ac", "1", "-ar", str(rate), "-f", "s16le", "-"]
     hop = max(1, int(rate * hop_s))
-    n = len(pcm) // hop
-    if n == 0:
-        return np.zeros(0, dtype=np.float32)
-    frames = pcm[: n * hop].reshape(n, hop)
-    return np.sqrt(np.mean(frames.astype(np.float64) ** 2, axis=1)).astype(np.float32)
+    block_bytes = hop * 2 * 64  # 64 hops per read
+    out: list[float] = []
+    carry = b""
+    deadline = time.monotonic() + timeout
+    try:
+        proc = subprocess.Popen(list(map(str, cmd)), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    except FileNotFoundError as e:
+        raise MediaError(f"{FFMPEG} not found on PATH") from e
+    assert proc.stdout is not None
+    try:
+        while True:
+            chunk = proc.stdout.read(block_bytes)
+            if not chunk:
+                break
+            buf = carry + chunk
+            n = len(buf) // (hop * 2)
+            if n:
+                frames = np.frombuffer(buf[: n * hop * 2], dtype=np.int16).astype(np.float32).reshape(n, hop) / 32768.0
+                out.extend(np.sqrt(np.mean(frames * frames, axis=1)).tolist())
+            carry = buf[n * hop * 2:]
+            if time.monotonic() > deadline:
+                proc.kill()
+                raise MediaError("rms decode timed out")
+        err = proc.stderr.read().decode("utf-8", "replace") if proc.stderr else ""
+        rc = proc.wait()
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+    if rc != 0:
+        if "does not contain any stream" in err or "Output file #0 does not contain" in err or "matches no streams" in err:
+            return np.zeros(0, dtype=np.float32)
+        raise MediaError(f"ffmpeg rms decode exited {rc}: {err[-800:]}")
+    return np.asarray(out, dtype=np.float32)
 
 
 _SIL_START = re.compile(r"silence_start:\s*(-?[\d.]+)")

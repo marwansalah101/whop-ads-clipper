@@ -6,7 +6,7 @@ campaign-approved footage and live Twitch streams into captioned 9:16 clips. It 
 post it asks you to submit the post on Whop (submission stays manual on purpose; see
 [docs/FINDINGS.md](docs/FINDINGS.md)).
 
-It runs 24/7 on an Oracle Cloud Always Free Ampere A1 VM (2 OCPU, 12 GB RAM, Ubuntu 24.04 LTS, ARM64).
+It runs 24/7 on an **AWS EC2 t4g.small** (ARM64 Graviton2, 2 vCPU, 2 GiB RAM + 4 GiB swap, Ubuntu 24.04 LTS).
 
 ```
           ┌──────────── capture ────────────┐        ┌──────────── worker ─────────────┐
@@ -28,22 +28,54 @@ It runs 24/7 on an Oracle Cloud Always Free Ampere A1 VM (2 OCPU, 12 GB RAM, Ubu
 Four systemd services (`clipper-capture`, `clipper-worker`, `clipper-poster`, `clipper-bot`) share one SQLite database.
 The worker does one heavy job at a time (whisper, scene detection, render) at `Nice=10`, so live capture always gets the CPU when it needs it.
 
+**Memory budget (2 GiB host):**
+
+* Whisper, scene detection and ffmpeg renders share one heavy-job lock (`data/heavy.lock`), so they never overlap.
+* Whisper loads `base.en` int8 in a separate process for each job, and that process exits afterwards, so the model's memory is freed.
+* Long sources are transcribed in 10-minute chunks.
+* Renders use `-threads 2` and run one at a time.
+* systemd caps each service:
+
+  | Service | `MemoryMax` |
+  |---|---|
+  | worker | 1400M |
+  | capture | 300M |
+  | poster | 200M |
+  | bot | 200M |
+
+  All have `Restart=always`.
+* `python -m clipper bench` shows the peak RSS of each stage (see §5).
+
 ---
 
-## 1. Create the server
+## 1. Create the server (AWS EC2 t4g.small)
 
-1. In Oracle Cloud, go to **Compute → Instances → Create instance**.
-   * Image: **Canonical Ubuntu 24.04** (aarch64). It ships Python 3.12 and ffmpeg 6.1, so no extra repositories are needed.
-   * Shape: **VM.Standard.A1.Flex**, 2 OCPU, 12 GB memory.
-   * Boot volume: 100 GB is plenty. Free accounts get 200 GB in total.
-   * Add your SSH public key.
-2. *(Recommended)* Upgrade the tenancy to **Pay As You Go**. Always-Free resources stay free,
-   and Oracle stops reclaiming "idle" instances (see FINDINGS §4.5).
-3. No inbound ports are needed. Instagram fetches videos through an outbound Cloudflare Tunnel.
+1. In the AWS console, open **EC2 → Launch instance**:
+   * **AMI:** *Ubuntu Server 24.04 LTS*, architecture **64-bit (Arm)**. It ships Python 3.12 and ffmpeg 6.1, so no extra repositories are needed.
+   * **Instance type:** **t4g.small** (2 vCPU, 2 GiB).
+   * **Key pair:** create or choose one for SSH.
+   * **Network:** allow SSH (22) from **your IP only**. No other inbound ports are needed, because Instagram fetches
+     videos through an outbound Cloudflare Tunnel.
+   * **Storage:** **30 GiB gp3**. This holds the OS, the 4 GiB swap file, the live buffers and 7 days of renders.
+2. *(Optional)* **CPU credits.** t4g instances launch in *unlimited* mode. clipper's daily average is under
+   the 20 % baseline (see FINDINGS §3), so this normally costs nothing extra. To rule out surplus-credit
+   charges entirely and accept slower renders when the credit balance is empty, switch to standard mode:
 
-```bash
-ssh ubuntu@<server-ip>
-```
+   ```bash
+   aws ec2 modify-instance-credit-specification --instance-credit-specifications "InstanceId=<i-...>,CpuCredits=standard"
+   ```
+
+3. Connect:
+
+   ```bash
+   ssh -i <key.pem> ubuntu@<public-ip>
+   ```
+
+`install.sh` creates a **4 GiB `/swapfile`** and sets `vm.swappiness=10`. Swap is a safety margin for spikes, not working memory.
+
+**Other hosts:** any Ubuntu 24.04 machine with 2 GiB RAM or more works, ARM64 or x86-64 (for example Oracle Cloud's
+Always Free A1, a Hetzner CAX11, or a Raspberry Pi 5 with 4/8 GB). On larger hosts you can raise the `MemoryMax`
+values in `systemd/clipper-*.service` and re-run `./install.sh`.
 
 ## 2. Install
 
@@ -62,7 +94,8 @@ cd ~/clipper && ./install.sh
 * cloudflared and the `codex` CLI (arm64 builds)
 * a virtualenv in `.venv` with faster-whisper, streamlink, yt-dlp, PySceneDetect and the Google/Anthropic SDKs
 * the `base.en` int8 whisper model, downloaded ahead of time
-* the systemd units and a journald size cap
+* the systemd units (with per-service memory caps) and a journald size cap
+* a 4 GiB swap file if the box has less than 3.5 GiB of swap (`--swap-gb=N` to change it, `0` to skip)
 
 It also creates `config.yaml`, plus `.env` with mode 600. Re-running it is safe.
 
@@ -315,11 +348,28 @@ It exits non-zero on any failure, including when codex is logged in with an API 
 If a platform is enabled but has no token, the poster exits with code 2 and systemd will not restart-loop it.
 Either finish that platform's credentials or set `platforms.<name>.enabled: false`.
 
-To measure speed on this box (45 s render + whisper):
+To measure speed and memory on this box:
 
 ```bash
 python -m clipper bench
 ```
+
+Each stage runs alone in a fresh process. The bench prints its time and **peak RSS**: the Python process plus the
+largest child it starts, such as ffmpeg or the whisper job. It warns, and exits 1, if any stage goes over 1.4 GB, the
+worker's `MemoryMax`. It waits for the heavy-job lock, so it's safe to run while the worker is up. Example output (illustrative: the scenes/render memory figures were measured in development, while the whisper figures and timings are t4g.small estimates):
+
+```
+stage        time    python     child   peak RSS
+idle         0.1s      50MB       0MB       50MB   idle
+scenes       5.5s     146MB      72MB      217MB   scenes (60s 1080p)
+whisper      9.0s      43MB     480MB      523MB   whisper (60s)
+render      75.0s      43MB     415MB      458MB   render (45s)
+OK: worst stage 523 MB <= 1400 MB limit (stages never run concurrently)
+```
+
+If the capture or poster service gets OOM-killed (`journalctl -k | grep -i oom`), raise that unit's `MemoryMax` (for
+example, capture to 400M when watching 2 streamers). With a quick tunnel, cloudflared runs inside the poster's
+200M budget; a named tunnel runs as its own service.
 
 ## 6. Run
 

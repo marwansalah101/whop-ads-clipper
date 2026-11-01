@@ -18,11 +18,11 @@ from typing import Optional
 from . import media
 from .config import Crop, RenderCfg
 from .errors import MediaError
+from .heavy import heavy_job
 from .transcribe import Word
 
 log = logging.getLogger(__name__)
 
-_RENDER_LOCK = threading.Lock()
 SLOWMO_FACTOR = 2.0
 SLOWMO_SPAN = 1.6  # seconds of source slowed down
 PUNCH_SPAN = 3.0
@@ -265,6 +265,7 @@ def build_command(job: RenderJob, cfg: RenderCfg, ass_path: str) -> tuple[list[s
     out_dur = tmap.out_duration
     kbps = video_kbps_cap(cfg, out_dur)
     cmd = [media.FFMPEG, "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
+           "-threads", str(cfg.threads),  # decoder threads too (fewer frame buffers in flight)
            "-ss", f"{job.start:.3f}", "-t", f"{dur:.3f}", "-i", job.media_path]
     if alabel is None:
         cmd += ["-f", "lavfi", "-t", f"{out_dur:.3f}", "-i", "anullsrc=r=48000:cl=stereo"]
@@ -282,7 +283,7 @@ def render(job: RenderJob, cfg: RenderCfg, workdir: Optional[str] = None) -> med
     """Render ``job`` and verify the output. Raises MediaError on failure."""
     Path(job.out_path).parent.mkdir(parents=True, exist_ok=True)
     tmp_out = str(Path(job.out_path).with_suffix(".part.mp4"))
-    with _RENDER_LOCK, tempfile.TemporaryDirectory(dir=workdir) as td:
+    with heavy_job("render"), tempfile.TemporaryDirectory(dir=workdir) as td:
         ass_path = str(Path(td) / "subs.ass")
         dur = job.end - job.start
         tmap = TimeMap(dur, slow_span(job, dur))

@@ -13,6 +13,7 @@ WorkingDirectory=@DIR@
 EnvironmentFile=@DIR@/.env
 Environment=PATH=@DIR@/.venv/bin:/usr/local/bin:/usr/bin:/bin
 Environment=PYTHONUNBUFFERED=1
+Environment=MALLOC_ARENA_MAX=2
 Environment=HOME=@HOME@
 ExecStart=@DIR@/.venv/bin/python -m clipper -c @DIR@/config.yaml bot
 Restart=always
@@ -20,6 +21,10 @@ RestartSec=15
 # exit code 2 = missing/invalid config or credentials: fix it instead of restart-looping
 RestartPreventExitStatus=2
 TimeoutStopSec=30
+# 2 GiB host (t4g.small): soft limit starts reclaim, hard limit swaps/OOM-kills -> Restart=always
+MemoryHigh=180M
+MemoryMax=200M
+MemorySwapMax=1G
 KillMode=mixed
 Nice=0
 NoNewPrivileges=true

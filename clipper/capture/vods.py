@@ -41,7 +41,9 @@ class ChannelNotFound(Exception):
 
 def vods_ytdlp(login: str, limit: int = 10, runner: Callable[..., subprocess.CompletedProcess] = subprocess.run,
                timeout_s: int = 120) -> list[Vod]:
-    binary = shutil.which("yt-dlp") or "yt-dlp"
+    from ..proc import tool
+
+    binary = tool("yt-dlp")
     url = f"https://www.twitch.tv/{login}/videos?filter=archives&sort=time"
     cmd = [binary, "--flat-playlist", "-J", "--playlist-end", str(limit), "--no-warnings", url]
     try:

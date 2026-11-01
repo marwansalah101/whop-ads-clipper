@@ -279,7 +279,19 @@ def build_command(job: RenderJob, cfg: RenderCfg, ass_path: str) -> tuple[list[s
     return cmd, tmap
 
 
-def render(job: RenderJob, cfg: RenderCfg, workdir: Optional[str] = None) -> media.ProbeInfo:
+def progress_parser(total_s: float, cb):
+    """ffmpeg ``-progress pipe:1`` lines -> percentage callback."""
+    def on_line(line: str) -> None:
+        if cb and line.startswith(("out_time_us=", "out_time_ms=")):
+            try:
+                us = int(line.split("=", 1)[1])
+            except ValueError:
+                return
+            cb(min(100.0, 100.0 * us / 1e6 / max(total_s, 0.1)))
+    return on_line
+
+
+def render(job: RenderJob, cfg: RenderCfg, workdir: Optional[str] = None, progress=None) -> media.ProbeInfo:
     """Render ``job`` and verify the output. Raises MediaError on failure."""
     Path(job.out_path).parent.mkdir(parents=True, exist_ok=True)
     tmp_out = str(Path(job.out_path).with_suffix(".part.mp4"))
@@ -292,7 +304,8 @@ def render(job: RenderJob, cfg: RenderCfg, workdir: Optional[str] = None) -> med
         cmd, tmap = build_command(job_tmp, cfg, ass_path)
         log.info("rendering %s [%.2f-%.2f] style=%s layout=%s", Path(job.media_path).name, job.start, job.end, job.edit_style, job.layout)
         try:
-            media.run(cmd, timeout=cfg.timeout_s)
+            cmd = cmd[:-1] + ["-progress", "pipe:1", "-nostats", cmd[-1]]
+            media.run(cmd, timeout=cfg.timeout_s, on_line=progress_parser(tmap.out_duration, progress))
         except MediaError:
             Path(tmp_out).unlink(missing_ok=True)
             raise

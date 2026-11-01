@@ -573,6 +573,23 @@ Some campaigns require you to submit a post on Whop **within 30 minutes of it go
   * transcript similarity > 0.8, or
   * an overlapping source range with the same edit style. That means a start less than 5 s apart, or more than 75 % overlap.
 
+### Operations notes
+
+* **Sources follow the config.** Removing a campaign or source from `config.yaml` marks its rows `removed`: they are
+  never downloaded or analysed again. Re-adding it reactivates the row.
+* **Local paths are processed in place** (no copy into `data/sources/`).
+* **Downloads** are the best ≤1080p at any fps.
+  * `source.max_duration: <seconds>` downloads only the start of a long video.
+  * A download is aborted, with an alert, if free disk is under 5 GB or under twice the expected size.
+  * Leftover `.part`/`.ytdl`/`Frag` files of sources that won't resume are deleted when the worker starts.
+* **Restarts are graceful.** On SIGTERM the worker stops yt-dlp, ffmpeg and whisper within seconds, and the interrupted
+  item resumes on the next start.
+* **`/status`** shows what the worker is doing, for example
+  `worker: render 42% (clip 17 (campaign)), heartbeat 0 min ago`.
+  * The "service has not reported" alert for the worker or poster fires only after 15 min without a heartbeat,
+    **and** only when no heavy job is running.
+* **Tool paths:** streamlink and yt-dlp resolve from the venv first; `install.sh` links them into `/usr/local/bin`.
+
 ### Troubleshooting: transcription fails with `open() got an unexpected keyword argument 'metadata_errors'`
 
 PyAV 19 broke faster-whisper 1.2.1. Install the pinned version, then check:

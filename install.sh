@@ -98,6 +98,11 @@ cd "$DIR"
 .venv/bin/pip install --upgrade pip wheel
 .venv/bin/pip install -r requirements.txt
 
+log "Expose venv tools on the system PATH (cron, interactive shells)"
+for t in streamlink yt-dlp; do
+  [ -x "$DIR/.venv/bin/$t" ] && $SUDO ln -sf "$DIR/.venv/bin/$t" "/usr/local/bin/$t"
+done
+
 log "Directories, config and secrets files"
 mkdir -p data tokens
 chmod 700 data tokens

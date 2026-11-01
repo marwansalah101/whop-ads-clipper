@@ -21,10 +21,14 @@ FFMPEG = "ffmpeg"
 FFPROBE = "ffprobe"
 
 
-def run(cmd: Sequence[str], timeout: Optional[float] = None, input_bytes: Optional[bytes] = None) -> subprocess.CompletedProcess:
+def run(cmd: Sequence[str], timeout: Optional[float] = None, input_bytes: Optional[bytes] = None,
+        on_line=None) -> subprocess.CompletedProcess:
+    """Tracked (interruptible on shutdown) subprocess; raises MediaError on failure."""
+    from . import proc
+
     log.debug("run: %s", " ".join(map(str, cmd)))
     try:
-        res = subprocess.run(list(map(str, cmd)), capture_output=True, timeout=timeout, input=input_bytes)
+        res = proc.run(cmd, timeout=timeout, input_bytes=input_bytes, on_line=on_line)
     except subprocess.TimeoutExpired as e:
         raise MediaError(f"{cmd[0]} timed out after {timeout}s") from e
     except FileNotFoundError as e:
@@ -138,8 +142,10 @@ def rms_series(src: str | Path, hop_s: float = 0.5, start: Optional[float] = Non
     out: list[float] = []
     carry = b""
     deadline = time.monotonic() + timeout
+    from . import proc as procmod
+
     try:
-        proc = subprocess.Popen(list(map(str, cmd)), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        proc = procmod.popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     except FileNotFoundError as e:
         raise MediaError(f"{FFMPEG} not found on PATH") from e
     assert proc.stdout is not None
@@ -162,6 +168,9 @@ def rms_series(src: str | Path, hop_s: float = 0.5, start: Optional[float] = Non
     finally:
         if proc.poll() is None:
             proc.kill()
+        procmod._forget(proc)
+    if rc != 0 and procmod.shutdown_requested():
+        raise procmod.Interrupted("rms decode stopped for shutdown")
     if rc != 0:
         if "does not contain any stream" in err or "Output file #0 does not contain" in err or "matches no streams" in err:
             return np.zeros(0, dtype=np.float32)
@@ -180,8 +189,10 @@ def silence_ratio(src: str | Path, start: float, dur: float, noise_db: float = -
         return 1.0
     cmd = [FFMPEG, "-nostdin", "-hide_banner", "-ss", f"{start:.3f}", "-i", str(src), "-t", f"{dur:.3f}",
            "-vn", "-af", f"silencedetect=noise={noise_db}dB:d={min_silence_s}", "-f", "null", "-"]
+    from . import proc
+
     try:
-        res = subprocess.run(cmd, capture_output=True, timeout=timeout)
+        res = proc.run(cmd, timeout=timeout)
     except subprocess.TimeoutExpired as e:
         raise MediaError("silencedetect timed out") from e
     err = res.stderr.decode("utf-8", "replace")

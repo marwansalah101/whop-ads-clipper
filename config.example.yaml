@@ -129,6 +129,7 @@ ops:
   keep_rendered_days: 7
   queue_stuck_h: 6
   capture_down_min: 10
+  service_stale_min: 15          # worker/poster alert only after 15 min without heartbeat AND idle
   alert_cooldown_h: 6
 
 campaigns:
@@ -137,7 +138,8 @@ campaigns:
     active: false
     source_mode: file
     source:
-      url: https://example.com/approved/trailer.mp4   # or  path: /srv/footage/podcast/
+      url: https://example.com/approved/trailer.mp4   # or  path: /srv/footage/podcast/ (used in place)
+      # max_duration: 3600       # optional: only download the first N seconds
     rate_per_1k: {youtube: 1.0, instagram: 1.0, tiktok: 1.0}
     min_payout: 1.0
     max_payout: 500

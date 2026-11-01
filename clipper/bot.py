@@ -428,9 +428,10 @@ class Bot:
                          f"failed {q.get((p, 'failed'), 0)}" + (f" — PAUSED ({paused['reason'][:80]})" if paused else ""))
         c = {r["status"]: r["n"] for r in self.db.all("SELECT status, COUNT(*) AS n FROM clips GROUP BY status")}
         lines.append("clips: " + ", ".join(f"{k} {v}" for k, v in sorted(c.items())) if c else "clips: none")
+        from .progress import describe as describe_heartbeat
+
         for svc in ("worker", "poster", "capture"):
-            age = self.db.heartbeat_age(svc)
-            lines.append(f"{svc}: {'never seen' if age is None else f'last seen {age / 60:.0f} min ago'}")
+            lines.append(describe_heartbeat(self.db, svc))
         return "\n".join(lines)
 
     # ------------------------------------------------------------------ ops

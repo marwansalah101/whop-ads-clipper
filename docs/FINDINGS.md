@@ -359,3 +359,72 @@ stage and warns above 1.4 GiB.
   3. `python -m clipper check` reports the installed av version against the pin. It also runs a **whisper smoke
      test**: 2 s of generated tone through the real worker path (the subprocess whisper job). A tone produces no
      words; the test checks that model load, decode and inference complete.
+
+## 12. Production fixes, "headline" style, story editing, style KB (2026-11-03)
+
+**Phase 1 (production bugs)**
+* **Stale sources:** rows from config entries that were removed were still `pending`/`downloading`, so the worker
+  kept resuming an old Twitch VOD. On every config (re)load, rows whose `uri` is no longer in the config become
+  `removed` and are never picked up again. If the uri reappears, the row is reactivated.
+* **Local sources** were already read in place (no copy). Kept, and now covered by a test.
+* **yt-dlp:** `bv*[height<=1080]+ba/b[height<=1080]` already allows any fps. `--download-sections "*0-<max>"` for
+  `source.max_duration`. The disk check uses yt-dlp's `--dump-json` size estimate (`filesize` /
+  `filesize_approx`, or bitrate × duration). It aborts and alerts when free space < 2 × estimate or < 5 GB.
+* **Graceful stop:**
+  * systemd sends SIGTERM to the whole cgroup (`KillMode=mixed` sends it to the main process only). Child processes
+    (yt-dlp, ffmpeg, the whisper job) must be killed by the worker.
+  * Every long subprocess is now tracked. SIGTERM terminates them, waits up to 5 s, then kills.
+  * The interrupted row is put back to its resumable state. yt-dlp resumes from its `.part` file with `--continue`.
+  * `TimeoutStopSec=15`.
+* **Heartbeats:** a background thread reports `{stage, progress %, detail}` every 30 s during analyze, transcribe
+  and render. ffmpeg progress comes from `-progress pipe:1`; analysis progress from the step count.
+  * `/status` shows the stage and progress.
+  * The "service has not reported" alert now fires only when the heartbeat is older than 15 min **and** the
+    worker's process isn't busy (no heavy job running).
+* **Tool paths:** systemd's PATH already starts with `.venv/bin`, but interactive shells and `cron` don't. Binaries
+  are now resolved from the venv's own `bin/` first (`sys.executable`'s directory), and `install.sh` symlinks
+  streamlink and yt-dlp into `/usr/local/bin`.
+
+**Phase 2 (render/story)**
+* **Pillow 13** has raqm + FriBiDi built in (checked in the sandbox), which handles ZWJ emoji sequences such as ❤️‍🩹.
+  The aarch64 wheel exists (manylinux_2_28). raqm loads FriBiDi at runtime, so `install.sh` installs `libfribidi0`
+  and `libraqm0`.
+* **Noto Color Emoji is a bitmap font with one strike at 109 px.** Pillow can only render it at size 109 with
+  `embedded_color=True`, so emoji runs are drawn at 109 px and scaled to the line height. Pillow doesn't fall back
+  between fonts, so the headline is split into text and emoji runs, each drawn with its own font.
+* **TikTok Sans** is OFL (released July 2025): Google Fonts / github.com/tiktok/TikTokSans, variable axes incl.
+  `wght`. `install.sh` fetches the variable TTF from the google/fonts repo, and SemiBold is set with
+  `set_variation_by_axes`. If the download fails it falls back to **Inter SemiBold** (`fonts-inter`, Ubuntu
+  universe). The sandbox has Inter + Noto Color Emoji, so tests render with Inter.
+* **Face detection:** OpenCV 5 (installed via scenedetect) **no longer ships the Haar cascades**. The built-in
+  `cv2.FaceDetectorYN` (YuNet) needs a ~230 kB ONNX model, which `install.sh` downloads to `data/models/`.
+  Without it, reaction zooms are centred. Runs on one frame per reaction segment, under the heavy-job lock.
+* **Cost of the new encode on t4g.small:**
+  * crf 18 / preset medium is about 2–3× slower than veryfast, roughly 2–3 min for a 25 s 1080×1920 clip.
+  * Lookahead adds about 100–200 MB, still under the worker's 1400M.
+  * Gaussian blur at σ 40 over full 1080×1920 is expensive on 2 cores, so the background is blurred at quarter
+    resolution (σ 10 ≈ σ 40 at full size) and scaled back up. That looks the same at a fraction of the cost.
+* **Captions (opt-in):** re-transcribing the *final* clip with `small.en`. small int8 is about 0.5–0.9 GB for a 25 s
+  clip with beam 1 and 2 threads (whisper job process, heavy lock). To avoid rendering twice, the concatenated
+  final audio is built first (cheap, audio only) and transcribed; the result is the exact final timeline, then
+  the video is rendered once. Source-chunk timestamps are never reused.
+* **Segment edits:** each segment is a separate `-ss/-t` input (fast seek, no decoding of unused footage). Audio
+  uses a real 2-frame `acrossfade`: each segment's audio is padded by half the fade on inner edges, so the total
+  length still equals the video length.
+
+**Phase 3 (knowledge base, captions, approval)**
+* **`codex exec --image/-i <file>`** attaches images to the first message (OpenAI CLI reference). `addref` passes
+  the keyframe strip that way, and falls back to text-only if the installed CLI rejects the flag.
+* **Telegram bots can download at most 20 MB per file** (`getFile`). A forwarded video over 20 MB can't be fetched
+  by `/addref`; the bot says so and suggests `python -m clipper addref` on the server.
+* **Runtime refs:** the repo's `style_refs/style_refs.yaml` stays read-only on the server, so `git pull` never
+  conflicts. Drafts, approved additions and auto-added own posts go to `data/refs/refs_local.yaml`, and the loader
+  merges both files. The cap is 30 refs; only `source: own` refs are dropped to stay under it, never manual ones.
+* **Tesseract:** `tesseract-ocr` (apt) for OCR of the headline region.
+* **Interpretations** (call out if wrong):
+  * `max_reposts` = how many clips may be made from the same source moment (overlapping range) per campaign.
+    Default 1, so style variants of one moment no longer stack up.
+  * Story total length = 15–25 s intersected with the campaign's min/max. If they don't intersect, the campaign
+    wins.
+  * "Never invent names": a Title-case word in the headline that isn't the first word must appear in
+    `campaign.people`, in the transcript, or in a small common-word allowlist.

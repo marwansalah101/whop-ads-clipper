@@ -88,6 +88,7 @@ class Rules(_Base):
 class FileSource(_Base):
     url: Optional[str] = None
     path: Optional[str] = None
+    max_duration: Optional[float] = Field(default=None, gt=0)  # seconds; only the first N s are downloaded
 
     @model_validator(mode="after")
     def _one(self) -> "FileSource":
@@ -417,6 +418,7 @@ class OpsCfg(_Base):
     keep_rendered_days: int = 7
     queue_stuck_h: float = 6.0
     capture_down_min: float = 10.0
+    service_stale_min: float = 15.0      # worker/poster: alert only after this long without a heartbeat AND idle
     alert_cooldown_h: float = 6.0
     log_max_mb: int = 10
     log_backups: int = 5

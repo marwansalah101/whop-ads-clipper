@@ -72,7 +72,7 @@ def test_buffer_extract_cleanup_and_cap(tmp_path, ts_segments):
 def test_recorder_commands_and_start():
     rec = SegmentRecorder("abc", Path("/tmp/x"), LiveCfg(streamlink_args=["--twitch-low-latency"]))
     sl, ff = rec.commands()
-    assert sl[:2] == ["streamlink", "--stdout"] and "https://www.twitch.tv/abc" in sl and sl[-1] == "720p60,720p,best"
+    assert Path(sl[0]).name == "streamlink" and sl[1] == "--stdout" and "https://www.twitch.tv/abc" in sl and sl[-1] == "720p60,720p,best"
     assert "--twitch-low-latency" in sl
     assert ff[ff.index("-segment_time") + 1] == "10" and "-strftime" in ff and ff[-1].endswith("seg_%Y%m%d-%H%M%S.ts")
     assert ff[ff.index("-c") + 1] == "copy"

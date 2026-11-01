@@ -76,6 +76,26 @@ def check_queues(db: Database, cfg: AppConfig, now: Optional[float] = None) -> l
     return found
 
 
+def heavy_lock_busy(data_dir: Path) -> bool:
+    """True if some process currently holds the heavy-job lock (whisper / render / analysis running)."""
+    import fcntl
+    import os
+
+    path = Path(data_dir) / "heavy.lock"
+    if not path.exists():
+        return False
+    fd = os.open(path, os.O_RDWR)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return True
+    else:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return False
+    finally:
+        os.close(fd)
+
+
 def check_services(db: Database, cfg: AppConfig, now: Optional[float] = None) -> list[str]:
     """Heartbeat-based liveness for worker/poster/capture, plus per-streamer recording health."""
     now = now or time.time()
@@ -86,10 +106,14 @@ def check_services(db: Database, cfg: AppConfig, now: Optional[float] = None) ->
         services.append("capture")
     for svc in services:
         age = db.heartbeat_age(svc, now)
-        if age is None or age > down_s:
-            msg = f"{svc} service has not reported for {'ever' if age is None else f'{age / 60:.0f} min'}"
-            problems.append(msg)
-            alert(db, f"service:{svc}", msg, cfg.ops.alert_cooldown_h, now=now)
+        limit = cfg.ops.service_stale_min * 60 if svc in ("worker", "poster") else down_s
+        if age is not None and age <= limit:
+            continue
+        if svc == "worker" and age is not None and heavy_lock_busy(cfg.data_dir):
+            continue  # a long transcribe/render holds the heavy-job lock: busy, not dead
+        msg = f"{svc} service has not reported for {'ever' if age is None else f'{age / 60:.0f} min'}"
+        problems.append(msg)
+        alert(db, f"service:{svc}", msg, cfg.ops.alert_cooldown_h, now=now)
     for camp in cfg.active_campaigns("live_twitch"):
         for streamer in camp.twitch_source.streamers:
             state = db.kv_get(f"live:{streamer}") or {}

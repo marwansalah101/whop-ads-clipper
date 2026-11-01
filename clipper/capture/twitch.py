@@ -99,7 +99,9 @@ class StreamlinkLiveChecker:
         self.runner = runner
 
     def check(self, login: str) -> Optional[dict]:
-        binary = shutil.which(self.binary) or self.binary
+        from ..proc import tool
+
+        binary = tool(self.binary) if "/" not in self.binary else self.binary
         cmd = [binary, "--json", "--loglevel", "warning", *self.extra_args, f"https://www.twitch.tv/{login}"]
         try:
             res = self.runner(cmd, capture_output=True, timeout=self.timeout_s)

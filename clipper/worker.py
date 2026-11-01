@@ -16,7 +16,10 @@ import numpy as np
 
 from . import media
 from .alerts import alert
-from .capture.file_source import Downloader, default_downloader, discover_sources, fetch_source, slug
+from . import proc
+from .capture.file_source import (Downloader, clean_partials, config_uris, default_downloader, discover_sources,
+                                  fetch_source, remove_stale_sources, slug)
+from .progress import Progress
 from .config import AppConfig, Campaign, ConfigManager
 from .db import Database, dumps, loads
 from .detect.scenes import detect_cuts
@@ -54,7 +57,9 @@ class Worker:
         self.scene_fn = scene_fn
         self._cfg_version = -1
         self._stop = False
+        self.progress = Progress(db, "worker")
         self.recover()
+        clean_partials(db, cfg)
 
     @property
     def cfg(self) -> AppConfig:
@@ -72,6 +77,8 @@ class Worker:
         if self.cfgm.version != self._cfg_version:
             ids = self.db.sync_campaigns(cfg.campaigns)
             self._cfg_version = self.cfgm.version
+            wanted = {ids[c.name]: config_uris(c) for c in cfg.campaigns if c.source_mode == "file"}
+            remove_stale_sources(self.db, wanted)
             for camp in cfg.active_campaigns("file"):
                 n = discover_sources(self.db, ids[camp.name], camp)
                 if n:
@@ -87,24 +94,33 @@ class Worker:
     def tick(self, now: Optional[float] = None) -> bool:
         now = now or time.time()
         self.sync()
-        self.db.heartbeat("worker")
+        self.progress.beat()
         did = False
         if self.selection_due(now):
             stats = run_selection(self.db, self.cfg, self.provider_factory, now=now)
             if stats["candidates"]:
                 log.info("selection: %s", stats)
             did = did or bool(stats["candidates"])
-        for step in (self.step_gate, self.step_render, self.step_transcribe_live, self.step_download, self.step_analyze):
-            if step(now):
-                return True
-        return did
+        try:
+            for step in (self.step_gate, self.step_render, self.step_transcribe_live, self.step_download, self.step_analyze):
+                if step(now):
+                    return True
+            return did
+        finally:
+            self.progress.idle()
 
     def run_forever(self, idle_sleep: float = 10.0) -> None:
-        signal.signal(signal.SIGTERM, lambda *_: setattr(self, "_stop", True))
+        # SIGTERM: flag stop and terminate yt-dlp/ffmpeg/whisper children within seconds; the
+        # interrupted item is left resumable (see recover()), so systemd never has to SIGKILL us.
+        proc.install_sigterm(lambda: setattr(self, "_stop", True))
+        self.progress.start()
         log.info("worker started")
         while not self._stop:
             try:
                 worked = self.tick()
+            except proc.Interrupted:
+                log.info("work interrupted for shutdown; it resumes on next start")
+                break
             except Exception as e:  # keep the service alive; record and back off
                 log.exception("worker tick failed")
                 self.db.log_error("worker", repr(e))
@@ -114,6 +130,9 @@ class Worker:
                     if self._stop:
                         break
                     time.sleep(1)
+        self.progress.set("stopping")
+        self.progress.beat()
+        self.progress.stop()
         log.info("worker stopped")
 
     def selection_due(self, now: float) -> bool:
@@ -163,8 +182,12 @@ class Worker:
             has_audio=media.has_audio(clip["media_path"]),
         )
         self.db.update("clips", clip["id"], status="rendering", render_attempts=clip["render_attempts"] + 1)
+        self.progress.set("render", 0, f"clip {clip['id']} ({camp.name})")
         try:
-            self.render_fn(job, self.cfg.render, workdir=str(self.tmp_dir()))
+            self._render(job)
+        except proc.Interrupted:
+            self.db.update("clips", clip["id"], status="approved", render_attempts=clip["render_attempts"])
+            raise
         except Exception as e:
             attempts = clip["render_attempts"] + 1
             failed = attempts >= MAX_RENDER_ATTEMPTS
@@ -186,6 +209,15 @@ class Worker:
         log.info("clip %d rendered -> %s", clip["id"], out)
         return True
 
+    def _render(self, job) -> None:
+        try:
+            self.render_fn(job, self.cfg.render, workdir=str(self.tmp_dir()),
+                           progress=lambda pct: self.progress.set("render", pct, self.progress.detail))
+        except TypeError as e:
+            if "progress" not in str(e):
+                raise
+            self.render_fn(job, self.cfg.render, workdir=str(self.tmp_dir()))
+
     def step_transcribe_live(self, now: float) -> bool:
         row = self.db.one("SELECT * FROM candidates WHERE status = 'new' ORDER BY id LIMIT 1")
         if not row:
@@ -193,6 +225,7 @@ class Worker:
         if not Path(row["media_path"]).is_file():
             self.db.update("candidates", row["id"], status="error", error="media missing")
             return True
+        self.progress.set("transcribe", None, f"candidate {row['id']}")
         try:
             segs = transcribe_media(self.transcriber, row["media_path"], workdir=str(self.tmp_dir()),
                                     chunk_s=self.cfg.transcribe.chunk_s)
@@ -212,7 +245,9 @@ class Worker:
         )
         if not row:
             return False
-        fetch_source(self.db, self.cfg, dict(row), self.downloader)
+        self.progress.set("download", 0, f"source {row['id']}: {row['uri'][:80]}")
+        fetch_source(self.db, self.cfg, dict(row), self.downloader,
+                     progress=lambda pct: self.progress.set("download", pct, self.progress.detail))
         return True
 
     def step_analyze(self, now: float) -> bool:
@@ -246,9 +281,16 @@ class Worker:
             ap.parent.mkdir(parents=True, exist_ok=True)
             log.info("analyzing source %d (%s)", src["id"], path)
             with heavy_job("analyze"):
+                self.progress.set("analyze", 5, f"source {src['id']}: transcribing")
                 segs = (transcribe_media(self.transcriber, path, workdir=str(self.tmp_dir()), chunk_s=self.cfg.transcribe.chunk_s)
                         if media.has_audio(path) else [])
-                cuts = self.scene_fn(path)
+                self.progress.set("analyze", 60, f"source {src['id']}: scene detection")
+                try:
+                    cuts = self.scene_fn(path, progress=lambda pct: self.progress.set("analyze", 60 + 0.35 * pct,
+                                                                                       self.progress.detail))
+                except TypeError:
+                    cuts = self.scene_fn(path)
+                self.progress.set("analyze", 95, f"source {src['id']}: variants")
             ap.write_text(json.dumps({"cuts": cuts, "transcript": json.loads(segments_to_json(segs))}))
             self.db.update("sources", src["id"], status="analyzed", transcript_path=str(ap), error=None)
         except Exception as e:

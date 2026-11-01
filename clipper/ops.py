@@ -7,6 +7,7 @@ import time
 from pathlib import Path
 from typing import Optional
 
+from . import availability
 from .alerts import alert, clear_alert
 from .config import AppConfig
 from .db import Database
@@ -43,19 +44,25 @@ def check_queues(db: Database, cfg: AppConfig, now: Optional[float] = None) -> l
     now = now or time.time()
     stuck_s = cfg.ops.queue_stuck_h * 3600
     found = []
+    av = availability.state(db, cfg, now)
     for platform in ("youtube", "instagram"):
         if db.platform_paused(platform) or not cfg.platforms.enabled(platform):
             continue
+        # waiting while the owner is unavailable is expected; only judge time inside an open window
+        if not av.open or av.started is None or now - av.started < 3600:
+            continue
         oldest = db.scalar("SELECT MIN(created_at) FROM posts WHERE platform = ? AND status = 'queued'", (platform,))
-        if oldest is None or now - oldest < stuck_s:
+        if oldest is None:
             continue
-        last_pub = db.scalar("SELECT MAX(published_at) FROM posts WHERE platform = ? AND status IN ('published','pending_public')", (platform,))
-        if last_pub and now - last_pub < stuck_s:
+        since = max(oldest, av.started)
+        last_pub = db.scalar("SELECT MAX(published_at) FROM posts WHERE platform = ? AND status IN ('published','pending_public')",
+                             (platform,))
+        if last_pub and last_pub >= since:
             continue
-        since = max(oldest, last_pub or 0)
-        if window_minutes_between(cfg, since, now) < 60:
-            continue  # no posting window has really been available yet
-        found.append(f"{platform} queue stuck: oldest queued post {(now - oldest) / 3600:.1f}h old, nothing published")
+        if window_minutes_between(cfg, since, now) < 60 and not cfg.posting.strict_us_windows and \
+                window_minutes_between(cfg, now, av.until or now) > 0:
+            continue  # still waiting for the US slot inside this window
+        found.append(f"{platform} queue stuck: nothing published in {(now - since) / 60:.0f} min of availability")
     for label, sql in (
         ("candidates awaiting transcription", "SELECT MIN(created_at) FROM candidates WHERE status = 'new'"),
         ("clips awaiting render", "SELECT MIN(updated_at) FROM clips WHERE status IN ('approved','selected')"),

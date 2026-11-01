@@ -16,9 +16,10 @@ from typing import Any, Iterable, Iterator, Optional
 
 log = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
-MIGRATIONS = [("posts", "public_at", "REAL")]
+MIGRATIONS = [("posts", "public_at", "REAL"), ("posts", "live_at", "REAL"), ("posts", "submit_state", "TEXT"),
+              ("posts", "submit_reminded_at", "REAL")]
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
@@ -116,6 +117,9 @@ CREATE TABLE IF NOT EXISTS posts (
     next_attempt_at REAL,
     published_at REAL,                  -- upload time (counts toward caps)
     public_at REAL,                     -- unaudited YouTube: when it was made public
+    live_at REAL,                       -- when the post went live / was handed off (submission clock starts)
+    submit_state TEXT,                  -- pending|submitted|expired_unsubmitted|submitted_late
+    submit_reminded_at REAL,
     created_at REAL NOT NULL,
     updated_at REAL NOT NULL,
     UNIQUE(clip_id, platform)

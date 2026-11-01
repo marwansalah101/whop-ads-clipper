@@ -13,8 +13,9 @@ from .config import AppConfig, ConfigManager
 from .db import Database, loads
 from .errors import AuthError, PublishError, TransientError
 from .post.base import PostContext, Publisher, social_caption
-from .post.lifecycle import notify_handoff, notify_make_public, promote_public, submit_button
-from .post.queue import backoff_s, next_post, platform_slot_open
+from . import availability
+from .post.lifecycle import notify_handoff, notify_make_public, promote_public, start_submit_clock, submit_button
+from .post.queue import backoff_s, next_post, platform_slot_open, posting_gate
 from .scheduler import Scheduler
 from .track import collect_audience, collect_metrics
 
@@ -35,7 +36,7 @@ class Poster:
         self.sched = Scheduler(db, "poster")
         cfg = cfgm.get()
         self.sched.every("tracking", cfg.tracking.interval_h * 3600, self.run_tracking, run_at_start=False)
-        self.sched.every("yt_public_check", 30 * 60, self.check_pending_public, run_at_start=False)
+        self.sched.every("yt_public_check", 5 * 60, self.check_pending_public, run_at_start=False)
         for name, every_s, fn in maintenance or []:
             self.sched.every(name, every_s, fn)
         self.recover()
@@ -117,10 +118,35 @@ class Poster:
         now = now or time.time()
         self.db.heartbeat("poster")
         self.sched.run_pending(now)
-        for platform in WINDOWED_PLATFORMS:
-            if platform in self.publishers:
-                self.maybe_publish(platform, now)
-        self.handoff_tiktok(now)
+        self.post_one(now)
+
+    def deadline_for(self, post: dict) -> int:
+        camp = self.cfg.campaign(post.get("campaign_name") or "")
+        return camp.submit_deadline_min if camp else 30
+
+    def post_one(self, now: float) -> Optional[int]:
+        """At most one post per tick, only inside an availability window, paced for submission."""
+        ok, why = posting_gate(self.db, self.cfg, now)
+        if not ok:
+            return None
+        candidates = []
+        for platform in WINDOWED_PLATFORMS + ("tiktok",):
+            if platform != "tiktok" and platform not in self.publishers:
+                continue
+            if platform == "tiktok" and not self.cfg.platforms.tiktok.enabled:
+                continue
+            slot_ok, _ = platform_slot_open(self.db, self.cfg, platform, now, windowed=platform != "tiktok")
+            if not slot_ok:
+                continue
+            post = next_post(self.db, self.cfg, platform, now, owner_available=True)
+            if post is not None:
+                candidates.append((post["created_at"], post["id"], platform, post))
+        for _created, _pid, platform, post in sorted(candidates, key=lambda c: (c[0], c[1])):
+            pid = self.handoff_tiktok_post(post, now) if platform == "tiktok" else self.publish_post(platform, post, now)
+            if pid is not None:
+                log.info("posted %d on %s (%s)", pid, platform, why)
+                return pid
+        return None
 
     def run_forever(self, interval: float = 30.0) -> int:
         signal.signal(signal.SIGTERM, lambda *_: setattr(self, "_stop", True))
@@ -144,12 +170,16 @@ class Poster:
         return PostContext.from_rows(post, clip, camp["name"], camp["campaign_url"])
 
     def maybe_publish(self, platform: str, now: float) -> Optional[int]:
-        ok, why = platform_slot_open(self.db, self.cfg, platform, now)
-        if not ok:
+        """Publish the next queued post on ``platform`` if the global gate and platform slot allow it."""
+        ok, _ = posting_gate(self.db, self.cfg, now)
+        if not ok or not platform_slot_open(self.db, self.cfg, platform, now)[0]:
             return None
-        post = next_post(self.db, self.cfg, platform, now)
+        post = next_post(self.db, self.cfg, platform, now, owner_available=True)
         if post is None:
             return None
+        return self.publish_post(platform, post, now)
+
+    def publish_post(self, platform: str, post: dict, now: float) -> Optional[int]:
         ctx = self.context(post)
         self.db.update("posts", post["id"], status="publishing", attempts=post["attempts"] + 1)
         log.info("publishing post %d (clip %d) to %s", post["id"], ctx.clip_id, platform)
@@ -174,7 +204,7 @@ class Poster:
             notify_make_public(self.db, post["id"])
             log.info("post %d uploaded private (unaudited project): %s; owner must make it public", post["id"], res.url)
         else:
-            notify_handoff(self.db, post["id"])
+            notify_handoff(self.db, post["id"], now, self.deadline_for(post))
             log.info("post %d published: %s", post["id"], res.url)
         return post["id"]
 
@@ -192,29 +222,41 @@ class Poster:
         log.warning("post %d will retry in %.0f min: %s", post["id"], delay / 60, err)
 
     def handoff_tiktok(self, now: float) -> int:
-        if not self.cfg.platforms.tiktok.enabled:
+        """TikTok handoffs follow the same availability gate and pacing as publishes (one per call)."""
+        ok, _ = posting_gate(self.db, self.cfg, now)
+        if not ok or not self.cfg.platforms.tiktok.enabled:
             return 0
-        n = 0
-        while True:
-            ok, _ = platform_slot_open(self.db, self.cfg, "tiktok", now, windowed=False)
-            if not ok:
-                break
-            post = next_post(self.db, self.cfg, "tiktok", now)
-            if post is None:
-                break
-            ctx = self.context(post)
-            text = (f"🎵 TikTok to post — {ctx.campaign}\n\n{social_caption(ctx, 2000)}\n\n"
-                    f"After posting, submit: {ctx.campaign_url}")
-            self.db.notify("tiktok", text, buttons=submit_button(post["id"]), file_path=ctx.video_path, post_id=post["id"])
-            self.db.update("posts", post["id"], status="handoff_sent", published_at=now, attempts=post["attempts"] + 1)
-            n += 1
-        return n
+        if not platform_slot_open(self.db, self.cfg, "tiktok", now, windowed=False)[0]:
+            return 0
+        post = next_post(self.db, self.cfg, "tiktok", now, owner_available=True)
+        return 1 if post is not None and self.handoff_tiktok_post(post, now) else 0
+
+    def handoff_tiktok_post(self, post: dict, now: float) -> Optional[int]:
+        ctx = self.context(post)
+        deadline = self.deadline_for(post)
+        text = (f"🎵 TikTok to post NOW — {ctx.campaign}\n\n{social_caption(ctx, 2000)}\n\n"
+                f"Post it, then submit within {deadline} min: {ctx.campaign_url}")
+        self.db.notify("tiktok", text, buttons=submit_button(post["id"]), file_path=ctx.video_path, post_id=post["id"])
+        self.db.update("posts", post["id"], status="handoff_sent", published_at=now, attempts=post["attempts"] + 1)
+        start_submit_clock(self.db, post["id"], now)
+        return post["id"]
+
+    def deadline_for_post_id(self, post_id: int) -> int:
+        name = self.db.scalar("SELECT k.name FROM posts p JOIN clips c ON c.id = p.clip_id JOIN campaigns k ON k.id = c.campaign_id "
+                              "WHERE p.id = ?", (post_id,))
+        return self.deadline_for({"campaign_name": name})
 
     def check_pending_public(self, now: float) -> int:
         """Promote pending_public YouTube posts the owner already made public (even without tapping Done)."""
         pub = self.publishers.get("youtube")
         if pub is None or not hasattr(pub, "privacy_status") or self.db.platform_paused("youtube"):
             return 0
+        # every 5 min while the owner is available (the submission clock is ticking), else every 30 min
+        if not availability.state(self.db, self.cfg, now).open:
+            last = float(self.db.kv_get("poster:yt_public_check_at", 0) or 0)
+            if now - last < 30 * 60:
+                return 0
+        self.db.kv_set("poster:yt_public_check_at", now)
         rows = self.db.all("SELECT id, external_id FROM posts WHERE platform = 'youtube' AND status = 'pending_public' "
                            "AND external_id IS NOT NULL")
         if not rows:
@@ -229,7 +271,7 @@ class Poster:
             return 0
         n = 0
         for r in rows:
-            if status.get(r["external_id"]) == "public" and promote_public(self.db, r["id"], now):
+            if status.get(r["external_id"]) == "public" and promote_public(self.db, r["id"], now, self.deadline_for_post_id(r["id"])):
                 log.info("post %d detected public; submission handoff queued", r["id"])
                 n += 1
         return n

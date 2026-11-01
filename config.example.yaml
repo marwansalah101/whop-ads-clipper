@@ -6,6 +6,7 @@ owner:
   tz: Africa/Cairo
   quiet_hours: "01:00-09:00"     # no Telegram messages; batched into the digest
   digest_time: "09:00"           # daily digest + summary (owner tz)
+  auto_available: []             # regular hours you can submit, e.g. ["18:00-21:00"] (owner tz); plus Telegram "Available 1h/2h/4h"
 
 posting:
   tz: America/New_York
@@ -13,6 +14,9 @@ posting:
   max_per_day: 6                 # per platform
   min_gap_minutes: 90            # between posts on the same platform
   max_attempts: 3
+  pace_minutes: 20               # between ANY two posts, so each can be submitted before its deadline
+  min_window_left_min: 15        # don't start a post if the availability window ends sooner
+  strict_us_windows: false       # true: never post outside the ET windows even while available
 
 paths:
   data_dir: data                 # relative to this file
@@ -132,6 +136,7 @@ campaigns:
     max_clips_per_day: 4
     max_variants: 12
     submit_window_sensitive: false
+    submit_deadline_min: 30      # campaign rule: submit within N minutes of the post going live
 
   - name: example-streamer
     campaign_url: https://whop.com/your-other-campaign

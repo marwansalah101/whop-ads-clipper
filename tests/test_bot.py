@@ -30,7 +30,9 @@ def test_quiet_hours_hold_then_digest(db, tmp_path):
     db.kv_set("sched:bot:ops", night)
     db.kv_set("sched:bot:hygiene", night)
     bot.tick(night)
-    assert tg.sent == []  # quiet hours: nothing sent
+    # quiet hours: alerts/legacy handoffs wait for the digest; TikTok handoffs (only made in windows) go out at once
+    assert [s[0] for s in tg.sent] == ["video", "text"] and "tiktok" in tg.sent[1][2]
+    tg.sent.clear()
     nine = cairo(2026, 10, 28, 9, 0)
     db.kv_set("sched:bot:ops", nine)
     bot.tick(nine)
@@ -40,9 +42,9 @@ def test_quiet_hours_hold_then_digest(db, tmp_path):
     cb = [b[0]["callback_data"] for b in texts[0][3]]
     assert f"sub:{pids[0]}" in cb and f"sub:{pids[1]}" in cb
     assert any("Daily summary" in t[2] for t in texts)
-    # tiktok file still delivered; alert+handoff folded into digest (not re-sent)
-    assert [s for s in tg.sent if s[0] == "video"]
+    # alert + legacy handoff folded into the digest (not re-sent); availability buttons offered
     assert not any(t[2] == "posted" for t in texts)
+    assert any("Ready queue" in t[2] and "avail:60" in str(t[3]) for t in texts)
     statuses = {r["kind"]: r["status"] for r in db.all("SELECT kind, status FROM notifications")}
     assert statuses == {"handoff": "digested", "alert": "digested", "tiktok": "sent"}
 

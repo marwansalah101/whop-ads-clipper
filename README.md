@@ -158,10 +158,11 @@ Campaign fields:
 
 Posting rules (top-level `posting`):
 
-* **Windows:** 11:00–14:00 and 18:00–23:00 America/New_York.
+* **Availability first:** nothing is posted unless you've opened a window (see §7).
+* **Windows:** 11:00–14:00 and 18:00–23:00 America/New_York are preferred inside your availability window.
 * **Limits:** at most 6 posts per day per platform, at least 90 minutes apart.
 * **Instagram:** also checked against its own 50-per-24h publishing limit.
-* **TikTok:** handoffs are not time-windowed, because you post them yourself.
+* **TikTok:** handoffs are sent only during availability windows, paced like the other platforms.
 
 ## 4. Credentials
 
@@ -451,22 +452,51 @@ cd ~/clipper && git pull && ./install.sh && sudo systemctl restart clipper.targe
 
 ## 7. Daily use (Telegram)
 
-* **After every publish:** a message with the campaign URL, the post URL and a **✅ Submitted** button. Submit the post on Whop, then tap the button.
-* **YouTube while unaudited:** first a 🔒 **Make public** message (Studio link + **✅ Done**). The submission message comes after you tap Done.
-* **TikTok:** the mp4 plus the caption and hashtags. Post it manually, submit it, then tap ✅.
-* **Quiet hours (01:00–09:00 Cairo):** nothing is sent. At **09:00** you get one digest (unsubmitted posts with buttons, TikToks
-  to post, overnight alerts) and the **daily summary**: per-campaign clips made, posted, submitted, views and estimated earnings,
-  plus the weekly audience country split (US share).
+Some campaigns require you to submit a post on Whop **within 30 minutes of it going live**
+(`campaign.submit_deadline_min`, default 30). For that reason clipper only posts while you say you're available.
+
+* **Availability.** Tap **🟢 Available 1h / 2h / 4h** to open a window, or **⏹ Stop** to close it. The buttons come
+  with `/available`, the 09:00 digest and the "N clips ready" nudge. `/stop` also closes the window.
+  * While no window is open, rendered clips wait in the **ready queue**.
+  * Outside quiet hours you get at most one "N clips ready" nudge every 3 h.
+  * For regular hours, set `owner.auto_available`, for example `["18:00-21:00"]` (Cairo time). That's when the
+    11:00–14:00 ET window falls.
+* **Pacing inside a window:**
+  * At most one post every **20 min** across all platforms (`posting.pace_minutes`).
+  * Daily caps and the per-platform gap (`posting.min_gap_minutes`) still apply.
+  * No post starts in the last 15 min of a window.
+  * clipper waits for ET posting-window time if there is any left in your window. If there isn't, it posts off-peak
+    (`posting.strict_us_windows: true` disables that).
+  * TikTok handoffs are only sent during windows.
+* **The moment a post is live**, you get **⏱ LIVE on <platform> — submit now** with the campaign URL, the post URL and
+  a **✅ Submitted** button. This message ignores quiet hours and is never batched into the digest.
+  * **Unaudited YouTube:** the post counts as live once you make it public in Studio and tap Done, or clipper
+    detects it within 5 min.
+  * **TikTok:** you get the mp4, caption and hashtags. Post it, submit it, then tap ✅.
+* **Deadline:**
+  * Not marked Submitted after 25 min: **one reminder**.
+  * Still not marked after 30 min: the post is marked `expired_unsubmitted` and counted in the daily summary
+    ("missed the deadline"). A late tap is recorded as `submitted_late`.
+  * TikTok posts get the reminder but are never auto-expired, because clipper can't know when you actually posted.
+* **Quiet hours (01:00–09:00 Cairo):** alerts are held. At **09:00** you get one digest with:
+  * any unsubmitted posts still inside their deadline
+  * the ready-queue size, with Available buttons
+  * overnight alerts
+  * YouTube Shorts still private after 48 h
+
+  It's followed by the **daily summary**: per campaign, clips made, posted, submitted, missed deadlines, views and
+  estimated earnings, plus the weekly audience country split.
 * **Commands:**
-  * `/status`: queues, paused platforms, service heartbeats
-  * `/pending`: posts waiting for submission, plus YouTube uploads still private
+  * `/available` and `/stop`
+  * `/status`: availability, queues, paused platforms, service heartbeats
+  * `/pending`
   * `/summary`
   * `/pause <platform>` and `/resume <platform>`
 * **Alerts:**
   * token or refresh failures (the platform is paused; clips are kept)
   * capture down for more than 10 min while a streamer is live
   * disk over 85 %
-  * queue stuck for more than 6 h
+  * nothing published after an hour of open availability
   * LLM failures, source or render failures
   * a live buffer that hits its size cap
 * **Disk hygiene:** rendered files are deleted 7 days after all their posts are done. Database rows are kept. Original sources are kept.

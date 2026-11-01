@@ -16,7 +16,8 @@ from .config import AppConfig, ConfigManager
 from .db import Database, loads
 from .errors import AuthError, TransientError
 from .ops import check_disk, check_queues, check_services, hygiene
-from .post.lifecycle import promote_public, studio_url
+from . import availability
+from .post.lifecycle import URGENT_KINDS, PLATFORM_LABEL, promote_public, studio_url, submit_button
 from .scheduler import Scheduler
 from .telegram_api import TelegramClient
 from .timeutil import fmt_local, is_quiet
@@ -73,6 +74,7 @@ class Bot:
         now = now or time.time()
         self.db.heartbeat("bot")
         self.sched.run_pending(now)  # digest first so held messages are batched, not flushed one by one
+        self.submission_watch(now)
         self.deliver_pending(now)
         self.poll_updates(poll_timeout)
 
@@ -110,11 +112,18 @@ class Bot:
             self.client.send_message(self.chat_id, row["text"], buttons)
 
     def deliver_pending(self, now: float) -> int:
-        if self.quiet(now):
-            return 0
+        """Send queued notifications.  Submission-related kinds go out immediately, even in quiet hours."""
+        quiet = self.quiet(now)
         sent = 0
-        for row in self.db.all("SELECT * FROM notifications WHERE status = 'pending' ORDER BY id LIMIT 20"):
-            if row["post_id"] and (self.is_submitted(row["post_id"]) or self._stale_make_public(row)):
+        if quiet:
+            marks = ",".join("?" for _ in URGENT_KINDS)
+            rows = self.db.all(f"SELECT * FROM notifications WHERE status = 'pending' AND kind IN ({marks}) ORDER BY id LIMIT 20",
+                               URGENT_KINDS)
+        else:
+            rows = self.db.all("SELECT * FROM notifications WHERE status = 'pending' ORDER BY id LIMIT 20")
+        for row in rows:
+            if row["post_id"] and (self.is_submitted(row["post_id"]) or self._stale_make_public(row)
+                                   or self._stale_reminder(row)):
                 self.db.execute("UPDATE notifications SET status='digested' WHERE id=?", (row["id"],))
                 continue
             try:
@@ -133,6 +142,45 @@ class Bot:
 
     def is_submitted(self, post_id: int) -> bool:
         return bool(self.db.scalar("SELECT 1 FROM submissions WHERE post_id = ?", (post_id,)))
+
+    def _stale_reminder(self, row) -> bool:
+        if row["kind"] != "submit_reminder":
+            return False
+        return self.db.scalar("SELECT submit_state FROM posts WHERE id = ?", (row["post_id"],)) != "pending"
+
+    # ------------------------------------------------------------------ submission deadline
+    def deadline_min(self, campaign_name: Optional[str]) -> int:
+        camp = self.cfg.campaign(campaign_name or "")
+        return camp.submit_deadline_min if camp else 30
+
+    def submission_watch(self, now: float) -> tuple[int, int]:
+        """One reminder 5 min before the deadline; expire YT/IG posts not submitted by the deadline."""
+        rows = self.db.all(
+            "SELECT p.id, p.platform, p.url, p.live_at, p.submit_reminded_at, k.name AS campaign, k.campaign_url "
+            "FROM posts p JOIN clips c ON c.id = p.clip_id JOIN campaigns k ON k.id = c.campaign_id "
+            "WHERE p.submit_state = 'pending' AND p.live_at IS NOT NULL")
+        reminded = expired = 0
+        for r in rows:
+            if self.is_submitted(r["id"]):
+                self.db.execute("UPDATE posts SET submit_state = 'submitted' WHERE id = ?", (r["id"],))
+                continue
+            deadline = self.deadline_min(r["campaign"]) * 60
+            age = now - r["live_at"]
+            if age >= deadline and r["platform"] != "tiktok":
+                self.db.execute("UPDATE posts SET submit_state = 'expired_unsubmitted', updated_at = ? WHERE id = ?", (now, r["id"]))
+                log.warning("post %d not submitted within %d min: expired_unsubmitted", r["id"], deadline // 60)
+                expired += 1
+                continue
+            if r["submit_reminded_at"] is None and age >= max(60, deadline - 5 * 60):
+                left = max(0, int((deadline - age) // 60))
+                self.db.notify(
+                    "submit_reminder",
+                    f"⏰ {left} min left to submit #{r['id']} ({PLATFORM_LABEL.get(r['platform'], r['platform'])}, {r['campaign']})\n"
+                    f"{r['url'] or '(your TikTok post)'}\nSubmit here: {r['campaign_url']}",
+                    buttons=submit_button(r["id"]), post_id=r["id"])
+                self.db.execute("UPDATE posts SET submit_reminded_at = ? WHERE id = ?", (now, r["id"]))
+                reminded += 1
+        return reminded, expired
 
     def _stale_make_public(self, row) -> bool:
         if row["kind"] != "make_public":
@@ -153,6 +201,7 @@ class Bot:
             "JOIN clips c ON c.id = p.clip_id JOIN campaigns k ON k.id = c.campaign_id "
             "LEFT JOIN submissions s ON s.post_id = p.id "
             "WHERE p.status IN ('published','handoff_sent') AND s.id IS NULL AND p.published_at >= ? "
+            "AND (p.submit_state IS NULL OR p.submit_state = 'pending') "
             "ORDER BY p.published_at LIMIT ?",
             (time.time() - 14 * 86400, limit),
         )
@@ -183,6 +232,10 @@ class Bot:
                 buttons.append([{"text": f"✅ Submitted #{r['id']} {PLATFORM_SHORT.get(r['platform'], '')}",
                                  "callback_data": f"sub:{r['id']}"}])
         self.client.send_message(self.chat_id, "\n".join(lines), buttons or None)
+        ready = self.ready_count()
+        av = availability.state(self.db, self.cfg, now)
+        self.client.send_message(self.chat_id, f"📦 Ready queue: {ready} post(s). {availability.describe(av, self.cfg.owner.tz)}\n"
+                                               "Open a window when you can submit within the deadline:", availability.keyboard())
         if to_publish:
             plines = ["🔒 Make these YouTube Shorts public in Studio (Visibility → Public), then tap Done:"]
             pbuttons = []
@@ -195,7 +248,7 @@ class Bot:
             self.client.send_message(self.chat_id, "\n".join(plines), pbuttons)
         # alerts, handoffs and make-public requests are covered by the digest; TikToks still need their file
         for r in held:
-            if r["kind"] in ("alert", "handoff", "make_public"):
+            if r["kind"] in ("alert", "handoff"):
                 self.db.execute("UPDATE notifications SET status='digested', sent_at=? WHERE id=?", (now, r["id"]))
         self.client.send_message(self.chat_id, daily_summary(self.db, self.cfg, now))
 
@@ -235,6 +288,9 @@ class Bot:
         if data.startswith("pub:"):
             self.handle_public_done(cq, data, msg)
             return
+        if data.startswith("avail:"):
+            self.handle_availability(cq, data)
+            return
         if not data.startswith("sub:"):
             self.client.answer_callback(cq["id"])
             return
@@ -247,7 +303,13 @@ class Bot:
             self.client.answer_callback(cq["id"], "unknown post")
             return
         self.db.execute("INSERT OR IGNORE INTO submissions(post_id, submitted_at) VALUES(?,?)", (post_id, time.time()))
-        self.client.answer_callback(cq["id"], f"Post #{post_id} marked submitted")
+        state = self.db.scalar("SELECT submit_state FROM posts WHERE id = ?", (post_id,))
+        if state == "expired_unsubmitted":
+            self.db.execute("UPDATE posts SET submit_state = 'submitted_late' WHERE id = ?", (post_id,))
+            self.client.answer_callback(cq["id"], f"#{post_id} recorded, but after the deadline (late)")
+        else:
+            self.db.execute("UPDATE posts SET submit_state = 'submitted' WHERE id = ?", (post_id,))
+            self.client.answer_callback(cq["id"], f"Post #{post_id} marked submitted")
         kb = (msg.get("reply_markup") or {}).get("inline_keyboard") or []
         new_kb = [[b if b.get("callback_data") != data else {"text": f"☑️ Submitted #{post_id}", "callback_data": "noop"}
                    for b in row] for row in kb]
@@ -280,6 +342,27 @@ class Bot:
         except Exception as e:
             log.info("could not edit markup: %s", e)
 
+    def handle_availability(self, cq: dict, data: str) -> None:
+        now = time.time()
+        arg = data.split(":", 1)[1]
+        if arg == "stop":
+            availability.stop(self.db, self.cfg, now)
+            self.client.answer_callback(cq["id"], "Stopped: clips stay in the ready queue")
+        else:
+            try:
+                minutes = int(arg)
+            except ValueError:
+                self.client.answer_callback(cq["id"], "bad button")
+                return
+            availability.start(self.db, minutes, now)
+            self.client.answer_callback(cq["id"], f"Available for {minutes // 60}h")
+        av = availability.state(self.db, self.cfg, now)
+        self.client.send_message(self.chat_id, f"{availability.describe(av, self.cfg.owner.tz)}\nReady queue: {self.ready_count()} post(s).")
+        log.info("availability: %s", av)
+
+    def ready_count(self) -> int:
+        return int(self.db.scalar("SELECT COUNT(*) FROM posts WHERE status = 'queued'") or 0)
+
     def handle_command(self, text: str) -> None:
         parts = text.split()
         if not parts:
@@ -287,7 +370,15 @@ class Bot:
         cmd = parts[0].split("@")[0].lower()
         arg = parts[1].lower() if len(parts) > 1 else ""
         if cmd in ("/start", "/help"):
-            self.client.send_message(self.chat_id, "Commands: /status /pending /summary /pause <platform> /resume <platform>")
+            self.client.send_message(self.chat_id, "Commands: /available /stop /status /pending /summary /pause <platform> "
+                                                   "/resume <platform>", availability.keyboard())
+        elif cmd == "/available":
+            av = availability.state(self.db, self.cfg, time.time())
+            self.client.send_message(self.chat_id, f"{availability.describe(av, self.cfg.owner.tz)}\nReady queue: "
+                                                   f"{self.ready_count()} post(s).", availability.keyboard())
+        elif cmd == "/stop":
+            availability.stop(self.db, self.cfg, time.time())
+            self.client.send_message(self.chat_id, "⏹ Stopped: clips stay in the ready queue.")
         elif cmd == "/status":
             self.client.send_message(self.chat_id, self.status_text())
         elif cmd == "/summary":
@@ -317,7 +408,7 @@ class Bot:
     def status_text(self) -> str:
         q = {(r["platform"], r["status"]): r["n"] for r in self.db.all(
             "SELECT platform, status, COUNT(*) AS n FROM posts GROUP BY platform, status")}
-        lines = ["🛠 Status"]
+        lines = ["🛠 Status", availability.describe(availability.state(self.db, self.cfg, time.time()), self.cfg.owner.tz)]
         for p in ("youtube", "instagram", "tiktok"):
             paused = self.db.platform_paused(p)
             lines.append(f"{p}: queued {q.get((p, 'queued'), 0)}, published {q.get((p, 'published'), 0) + q.get((p, 'handoff_sent'), 0)}, "
@@ -339,3 +430,17 @@ class Bot:
             paused = self.db.platform_paused(p)
             if paused:
                 alert(self.db, f"paused_reminder:{p}", f"{p} queue is still paused: {paused['reason'][:200]}", 12)
+        self.ready_nudge(now)
+
+    def ready_nudge(self, now: float) -> bool:
+        """Outside quiet hours, at most every 3 h: 'N clips ready' with the Available buttons."""
+        if self.quiet(now) or availability.state(self.db, self.cfg, now).open:
+            return False
+        n = self.ready_count()
+        last = float(self.db.kv_get("bot:ready_nudge_at", 0) or 0)
+        if n == 0 or now - last < 3 * 3600:
+            return False
+        self.db.kv_set("bot:ready_nudge_at", now)
+        self.db.notify("availability", f"📦 {n} post(s) ready. Tap when you can submit within the deadline:",
+                       buttons=availability.keyboard())
+        return True

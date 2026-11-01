@@ -219,3 +219,36 @@ stage and warns above 1.4 GiB.
   * A system-user token set to "Never" reports `expires_at` 0.
   * A user token typically lasts about 60 days, and its `data_access_expires_at` about 90 days.
   * clipper alerts 7 days before `expires_at`. At expiry the API returns error 190, which pauses the Instagram queue.
+
+## 8. Submission window: availability mode, immediate pings, pacing (2026-11-01)
+
+* **The 30-minute rule isn't a general Whop rule.** I couldn't find it in Whop's Content Rewards docs. The only
+  published source is one campaign's creator guidelines (TripRank: "Submit your post link within 30 min of
+  posting"). General clipping guides only say "submit immediately". So the deadline is per campaign
+  (`campaign.submit_deadline_min`, default 30), and other campaigns can set a longer value.
+* **US posting windows rarely overlap Cairo waking hours.** Cairo is ET + 7 h for most of the year, and ET + 6 h
+  in the few weeks when only one of the two countries is on DST.
+  * ET 11:00–14:00 is Cairo **18:00–21:00** (17:00–20:00 at +6). This is the only overlap with normal waking hours.
+  * ET 18:00–23:00 is Cairo **01:00–06:00**, which falls inside the default quiet hours.
+  * Behaviour: inside an availability window, clipper waits for ET-window minutes if any are still ahead in that
+    window, and posts in them. If the whole window falls outside the ET windows, it posts anyway ("off-peak"),
+    because otherwise an 11:00 Cairo window would never post. `posting.strict_us_windows: true` turns this
+    fallback off.
+* **Unaudited YouTube adds a manual step to the 30 minutes.** A private upload isn't live until you make it public
+  in Studio. clipper therefore starts the deadline at **go-live** (Done tap or auto-detect, `public_at`), not at
+  upload. While a window is open, the auto-detect poll runs every 5 minutes (1 quota unit per call) instead of
+  every 30. I couldn't confirm whether YouTube's own `publishedAt` for a private→public video is the upload time
+  or the go-live time (**unverified**). If campaigns read that field, make videos public quickly.
+* **TikTok's go-live time is unknown to clipper**, because you post manually. TikTok handoffs get the 25-minute
+  reminder, but are **not** auto-expired: there's no reliable post time to measure from.
+* **Pacing with the existing per-platform gap:** the 20-minute global pace is added on top of
+  `posting.min_gap_minutes` (90 per platform). In a 1-hour window you'll get at most one YouTube and one Instagram
+  post, plus TikToks, about 20 minutes apart. Lower `min_gap_minutes` if you want more per window.
+* **Don't start a post right before the window closes:** a post is only started if at least
+  `posting.min_window_left_min` (15) minutes of the window remain. Instagram can spend up to 5 minutes processing
+  before it goes live.
+* **The ready queue grows while you're unavailable.** Renders stay on disk until they're posted (hygiene only
+  deletes after posts are final). Outside quiet hours, the bot sends at most one "N clips ready" message every
+  3 hours, with the Available buttons.
+* **"Queue stuck" alerts** now only count time when an availability window was open. Waiting while you're away
+  is expected.

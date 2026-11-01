@@ -12,7 +12,7 @@ from clipper.post.base import PublishResult
 from clipper.post.quota import QuotaGuard
 from clipper.poster import Poster
 
-from .helpers import FakeTelegram, cairo, campaign, et, seed_rendered_clip
+from .helpers import FakeTelegram, cairo, campaign, et, open_window, seed_rendered_clip
 from .test_poster import FakePub, Mgr
 from .test_youtube import CTX, pub as yt_pub
 
@@ -72,6 +72,7 @@ class ManualPub(FakePub):
 def make_poster(db, tmp_path, pub):
     cfg = AppConfig.model_validate({"campaigns": [campaign()]})
     pids = seed_rendered_clip(db, cfg, tmp_path, n=2)
+    open_window(db, et(2026, 10, 27, 11), 24 * 60)
     return Poster(Mgr(cfg), db, {"youtube": pub}), pids, cfg
 
 
@@ -84,7 +85,7 @@ def test_poster_marks_pending_public_and_asks_owner(db, tmp_path):
     n = db.one("SELECT * FROM notifications")
     assert n["kind"] == "make_public" and "studio.youtube.com/video/vid%d/edit" % pids[0] in n["text"]
     assert f"pub:{pids[0]}" in n["buttons_json"] and "studio.youtube.com" in n["buttons_json"]
-    assert db.scalar("SELECT COUNT(*) FROM notifications WHERE kind='handoff'") == 0
+    assert db.scalar("SELECT COUNT(*) FROM notifications WHERE kind='submit'") == 0
     # counts toward spacing: no second upload 30 min later
     poster.tick(et(2026, 10, 27, 12, 30))
     assert len(pub.calls) == 1
@@ -92,7 +93,8 @@ def test_poster_marks_pending_public_and_asks_owner(db, tmp_path):
     pub.public_ids.add(f"vid{pids[0]}")
     assert poster.check_pending_public(et(2026, 10, 27, 13)) == 1
     assert db.one("SELECT status, public_at FROM posts WHERE id=?", (pids[0],))["status"] == "published"
-    assert db.scalar("SELECT COUNT(*) FROM notifications WHERE kind='handoff'") == 1
+    assert db.scalar("SELECT COUNT(*) FROM notifications WHERE kind='submit'") == 1
+    assert db.one("SELECT live_at FROM posts WHERE id=?", (pids[0],))["live_at"] == et(2026, 10, 27, 13)  # clock starts at go-live
     assert poster.check_pending_public(et(2026, 10, 27, 13, 30)) == 0  # idempotent
 
 
@@ -106,19 +108,19 @@ def test_done_button_promotes_and_queues_submission(db, tmp_path):
                    "message": {"message_id": 9, "chat": {"id": 555}, "reply_markup": {"inline_keyboard": kb}}}}]
     bot.poll_updates(0)
     assert db.one("SELECT status FROM posts WHERE id=?", (pids[0],))["status"] == "published"
-    h = db.one("SELECT * FROM notifications WHERE kind='handoff'")
+    h = db.one("SELECT * FROM notifications WHERE kind='submit'")
     assert f"sub:{pids[0]}" in h["buttons_json"] and "whop.com/c" in h["text"]
     assert tg.edits[0][1][1][0]["callback_data"] == "noop"
     tg.updates = [{"update_id": 2, "callback_query": {"id": "d", "data": f"pub:{pids[0]}",
                    "message": {"message_id": 9, "chat": {"id": 555}}}}]
     bot.poll_updates(0)
     assert "already published" in tg.answers[-1][1]
-    assert db.scalar("SELECT COUNT(*) FROM notifications WHERE kind='handoff'") == 1
+    assert db.scalar("SELECT COUNT(*) FROM notifications WHERE kind='submit'") == 1
 
 
-def test_make_public_respects_quiet_hours_and_48h_reminders(db, tmp_path):
+def test_make_public_bypasses_quiet_hours_and_48h_reminders(db, tmp_path):
     poster, pids, cfg = make_poster(db, tmp_path, ManualPub())
-    upload = et(2026, 10, 27, 22)  # 05:00 Cairo: quiet hours
+    upload = et(2026, 10, 27, 22)  # 05:00 Cairo: quiet hours, but the owner opened an availability window
     poster.tick(upload)
     tg = FakeTelegram()
     bot = Bot(Mgr(cfg), db, tg, 555)
@@ -126,15 +128,14 @@ def test_make_public_respects_quiet_hours_and_48h_reminders(db, tmp_path):
         db.kv_set(f"sched:bot:{job}", upload)
     db.kv_set("sched:bot:digest", "2026-10-27")
     bot.tick(upload)
-    assert tg.sent == []  # held
+    sent = [s for s in tg.sent if s[0] == "text"]
+    assert len(sent) == 1 and "Uploaded PRIVATE" in sent[0][2] and f"pub:{pids[0]}" in str(sent[0][3])  # immediate
+    tg.sent.clear()
     day1 = cairo(2026, 10, 28, 9)
     for job in ("ops", "hygiene"):
         db.kv_set(f"sched:bot:{job}", day1)
     bot.tick(day1)
-    texts = [s for s in tg.sent if s[0] == "text"]
-    pub_msg = next(t for t in texts if "Make these YouTube Shorts public" in t[2])
-    assert f"pub:{pids[0]}" in str(pub_msg[3]) and "⚠️" not in pub_msg[2]
-    assert db.one("SELECT status FROM notifications WHERE kind='make_public'")["status"] == "digested"
+    assert not any("Make these YouTube Shorts public" in s[2] for s in tg.sent if s[0] == "text")  # already sent, <48h
     # next day (<48h since upload): not re-listed in the digest
     tg.sent.clear()
     day2 = cairo(2026, 10, 29, 9)
@@ -170,4 +171,5 @@ def test_migration_adds_public_at(tmp_path):
     db = Database(path)
     cols = {r["name"] for r in db.all("PRAGMA table_info(posts)")}
     assert "public_at" in cols
-    assert db.scalar("SELECT value FROM meta WHERE key='schema_version'") == "2"
+    assert {"live_at", "submit_state", "submit_reminded_at"} <= cols
+    assert db.scalar("SELECT value FROM meta WHERE key='schema_version'") == "3"

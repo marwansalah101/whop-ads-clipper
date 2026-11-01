@@ -1,4 +1,9 @@
-"""Posting rules: ET windows, daily cap, spacing, owner-awake constraint, fair ordering."""
+"""Posting rules.
+
+Global gate (all platforms): an owner availability window must be open with enough time left,
+posts are paced ``posting.pace_minutes`` apart (each must be submitted within the deadline), and
+inside a window the US (ET) posting windows are preferred.  Per platform: daily cap and gap.
+"""
 from __future__ import annotations
 
 import time
@@ -7,6 +12,7 @@ from typing import Optional
 
 from ..config import AppConfig
 from ..db import Database
+from .. import availability
 from ..timeutil import in_any_window, is_quiet, local_day_start
 
 DONE_STATUSES = ("published", "handoff_sent", "pending_public")
@@ -32,8 +38,6 @@ def platform_slot_open(db: Database, cfg: AppConfig, platform: str, now: float, 
         return False, "disabled"
     if db.platform_paused(platform):
         return False, "paused"
-    if windowed and not in_any_window(now, cfg.posting.tz, cfg.posting.windows):
-        return False, "outside posting window"
     if published_today(db, cfg, platform, now) >= cfg.posting.max_per_day:
         return False, "daily cap reached"
     if windowed:
@@ -43,7 +47,40 @@ def platform_slot_open(db: Database, cfg: AppConfig, platform: str, now: float, 
     return True, "ok"
 
 
-def next_post(db: Database, cfg: AppConfig, platform: str, now: float) -> Optional[dict]:
+def last_post_event(db: Database) -> Optional[float]:
+    return db.scalar("SELECT MAX(published_at) FROM posts WHERE status IN ('published','handoff_sent','pending_public')")
+
+
+def us_minutes_between(cfg: AppConfig, t0: float, t1: float, step: float = 60.0) -> float:
+    mins, t = 0.0, t0
+    while t < t1:
+        if in_any_window(t, cfg.posting.tz, cfg.posting.windows):
+            mins += step / 60
+        t += step
+    return mins
+
+
+def posting_gate(db: Database, cfg: AppConfig, now: float) -> tuple[bool, str]:
+    """May *any* post go out right now (before per-platform caps)?"""
+    av = availability.state(db, cfg, now)
+    if not av.open:
+        return False, "owner not available"
+    latest_start = (av.until or now) - cfg.posting.min_window_left_min * 60
+    if now > latest_start:
+        return False, "availability window closing"
+    last = last_post_event(db)
+    if last is not None and now - last < cfg.posting.pace_minutes * 60:
+        return False, "pacing"
+    if not in_any_window(now, cfg.posting.tz, cfg.posting.windows):
+        if cfg.posting.strict_us_windows:
+            return False, "outside US posting window"
+        if us_minutes_between(cfg, now, latest_start) > 0:
+            return False, "waiting for a US posting window inside the availability window"
+        return True, "off-peak (no US window in this availability window)"
+    return True, "ok"
+
+
+def next_post(db: Database, cfg: AppConfig, platform: str, now: float, owner_available: bool = False) -> Optional[dict]:
     """Pick the next eligible queued post (campaign with fewest posts today first, then oldest)."""
     rows = db.all(
         "SELECT p.*, c.render_path, c.campaign_id, k.name AS campaign_name FROM posts p "
@@ -67,7 +104,7 @@ def next_post(db: Database, cfg: AppConfig, platform: str, now: float) -> Option
         if not r["render_path"] or not Path(r["render_path"]).is_file():
             db.update("posts", r["id"], status="failed", last_error="rendered file missing")
             continue
-        if camp.submit_window_sensitive and quiet:
+        if camp.submit_window_sensitive and quiet and not owner_available:
             continue
         cid = r["campaign_id"]
         if cid not in per_campaign_today:

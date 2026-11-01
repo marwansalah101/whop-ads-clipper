@@ -73,3 +73,10 @@ def campaign(name="c", **kw):
          "rules": {"min_s": 10, "max_s": 30, "required_tags": ["#Tag"]}}
     c.update(kw)
     return c
+
+
+def open_window(db, now, minutes=240):
+    """Owner taps 'Available' at ``now``."""
+    from clipper import availability
+
+    return availability.start(db, minutes, now)

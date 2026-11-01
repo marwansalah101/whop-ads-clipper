@@ -4,7 +4,7 @@ from clipper.config import AppConfig
 from clipper.ops import check_disk, check_queues, check_services, hygiene
 from clipper.track import collect_audience, collect_metrics, daily_summary, est_earnings
 
-from .helpers import campaign, et, seed_rendered_clip
+from .helpers import campaign, et, open_window, seed_rendered_clip
 
 
 def test_est_earnings_floor_and_cap():
@@ -42,7 +42,9 @@ def test_disk_and_queue_alerts(db, tmp_path):
     assert db.scalar("SELECT COUNT(*) FROM notifications WHERE kind='alert'") == 1
     created = et(2026, 10, 27, 10)
     seed_rendered_clip(db, cfg, tmp_path, created_at=created)
-    found = check_queues(db, cfg, et(2026, 10, 27, 19))
+    assert check_queues(db, cfg, et(2026, 10, 27, 19)) == []  # owner unavailable: waiting is expected
+    open_window(db, et(2026, 10, 27, 11), 240)
+    found = check_queues(db, cfg, et(2026, 10, 27, 13))
     assert any("youtube queue stuck" in f for f in found)
     assert check_queues(db, AppConfig.model_validate({"campaigns": [campaign()]}), created + 3600) == []
 

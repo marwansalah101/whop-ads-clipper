@@ -115,6 +115,7 @@ def daily_summary(db: Database, cfg: AppConfig, now: Optional[float] = None) -> 
     camps = db.all("SELECT id, name FROM campaigns WHERE active = 1 ORDER BY name")
     tot_views = 0
     tot_earn = 0.0
+    tot_expired = 0
     for k in camps:
         made = db.scalar("SELECT COUNT(*) FROM clips WHERE campaign_id = ? AND rendered_at >= ?", (k["id"], since)) or 0
         rejected = db.scalar("SELECT COUNT(*) FROM clips WHERE campaign_id = ? AND status='rejected' AND updated_at >= ?",
@@ -122,6 +123,10 @@ def daily_summary(db: Database, cfg: AppConfig, now: Optional[float] = None) -> 
         posted = db.scalar(
             "SELECT COUNT(*) FROM posts p JOIN clips c ON c.id = p.clip_id WHERE c.campaign_id = ? "
             "AND p.status IN ('published','handoff_sent','pending_public') AND p.published_at >= ?", (k["id"], since)) or 0
+        expired = db.scalar(
+            "SELECT COUNT(*) FROM posts p JOIN clips c ON c.id = p.clip_id WHERE c.campaign_id = ? "
+            "AND p.submit_state IN ('expired_unsubmitted','submitted_late') AND p.live_at >= ?", (k["id"], since)) or 0
+        tot_expired += expired
         awaiting = db.scalar(
             "SELECT COUNT(*) FROM posts p JOIN clips c ON c.id = p.clip_id WHERE c.campaign_id = ? AND p.status = 'pending_public'",
             (k["id"],)) or 0
@@ -135,9 +140,10 @@ def daily_summary(db: Database, cfg: AppConfig, now: Optional[float] = None) -> 
         tot_views += views
         tot_earn += earn
         lines.append(f"\n• {k['name']}: clips {made} (rejected {rejected}), posted {posted}"
-                     + (f" ({awaiting} awaiting public)" if awaiting else "") + f", submitted {submitted}, "
+                     + (f" ({awaiting} awaiting public)" if awaiting else "") + f", submitted {submitted}" + (f" (⚠️ {expired} missed the deadline)" if expired else "") + ", "
                      f"views {views:,}, est. ${earn:,.2f}")
-    lines.append(f"\nTotal tracked views {tot_views:,} · est. earnings ${tot_earn:,.2f}")
+    lines.append(f"\nTotal tracked views {tot_views:,} · est. earnings ${tot_earn:,.2f}"
+                 + (f" · expired_unsubmitted {tot_expired}" if tot_expired else ""))
     aud = audience_line(db)
     if aud:
         lines.append("\n🌎 Audience (latest weekly): " + " | ".join(aud))

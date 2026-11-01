@@ -1,7 +1,7 @@
 from clipper.config import AppConfig
 from clipper.post.queue import next_post, platform_slot_open
 
-from .helpers import campaign, cairo, et, seed_rendered_clip
+from .helpers import campaign, cairo, et, open_window, seed_rendered_clip
 
 
 def cfg_with(*camps, **posting):
@@ -17,7 +17,6 @@ def test_window_cap_gap(db, tmp_path):
     pids = seed_rendered_clip(db, cfg, tmp_path, n=8)
     noon = et(2026, 10, 27, 12)
     assert platform_slot_open(db, cfg, "youtube", noon)[0]
-    assert platform_slot_open(db, cfg, "youtube", et(2026, 10, 27, 15))[1] == "outside posting window"
     publish(db, pids[0], noon)
     assert platform_slot_open(db, cfg, "youtube", noon + 3600)[1] == "min gap"
     assert platform_slot_open(db, cfg, "youtube", noon + 91 * 60)[0]

@@ -122,6 +122,7 @@ class Campaign(_Base):
     max_clips_per_day: int = Field(default=6, ge=0)
     max_variants: int = Field(default=12, ge=1)
     submit_window_sensitive: bool = False
+    submit_deadline_min: int = Field(default=30, ge=5)  # Whop submission deadline after the post goes live
     edit_styles: list[str] = Field(default_factory=lambda: list(EDIT_STYLES))
     extra_hashtags: list[str] = Field(default_factory=list)
 
@@ -172,6 +173,13 @@ class OwnerCfg(_Base):
     tz: str = "Africa/Cairo"
     quiet_hours: str = "01:00-09:00"
     digest_time: str = "09:00"
+    # Regular hours when you're available to submit (owner tz), in addition to Telegram "Available 1h/2h/4h".
+    auto_available: list[str] = Field(default_factory=list)
+
+    @field_validator("auto_available")
+    @classmethod
+    def _aa(cls, v: list[str]) -> list[str]:
+        return [_check_range(r) for r in v]
 
     @field_validator("quiet_hours")
     @classmethod
@@ -188,8 +196,11 @@ class PostingCfg(_Base):
     tz: str = "America/New_York"
     windows: list[str] = Field(default_factory=lambda: ["11:00-14:00", "18:00-23:00"])
     max_per_day: int = Field(default=6, ge=0)
-    min_gap_minutes: int = Field(default=90, ge=0)
+    min_gap_minutes: int = Field(default=90, ge=0)   # per platform
     max_attempts: int = Field(default=3, ge=1)
+    pace_minutes: int = Field(default=20, ge=1)      # any two posts (all platforms) at least this far apart
+    min_window_left_min: int = Field(default=15, ge=0)  # don't start a post when the availability window ends sooner
+    strict_us_windows: bool = False                  # true: never post outside the ET windows, even when available
 
     @field_validator("windows")
     @classmethod

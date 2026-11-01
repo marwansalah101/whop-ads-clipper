@@ -15,6 +15,7 @@ log = logging.getLogger(__name__)
 
 MAX_TEXT = 4096
 MAX_CAPTION = 1024
+MAX_DOWNLOAD = 20 * 1024 * 1024  # Bot API getFile limit
 
 
 class TelegramClient:
@@ -25,6 +26,7 @@ class TelegramClient:
         self.token = token
         self.http = http or httpx.Client(timeout=httpx.Timeout(30, read=70))
         self.base = f"{base_url}/bot{token}"
+        self.file_base = f"{base_url}/file/bot{token}"
 
     def _call(self, method: str, data: Optional[dict] = None, files: Optional[dict] = None, timeout: Optional[float] = None) -> Any:
         try:
@@ -78,6 +80,31 @@ class TelegramClient:
         with open(path, "rb") as fh:
             res = self._call("sendVideo", data, files={"video": (Path(path).name, fh, "video/mp4")}, timeout=300)
         return int(res["message_id"])
+
+    def send_photo(self, chat_id: int | str, path: str | Path, caption: str = "",
+                   buttons: Optional[list[list[dict[str, str]]]] = None) -> int:
+        data: dict[str, Any] = {"chat_id": chat_id, "caption": caption[:MAX_CAPTION]}
+        mk = self._markup(buttons)
+        if mk:
+            data["reply_markup"] = mk
+        with open(path, "rb") as fh:
+            res = self._call("sendPhoto", data, files={"photo": (Path(path).name, fh, "image/jpeg")}, timeout=120)
+        return int(res["message_id"])
+
+    def download_file(self, file_id: str, dest: str | Path) -> Path:
+        """getFile + download (the Bot API serves at most 20 MB per file)."""
+        info = self._call("getFile", {"file_id": file_id})
+        if (info.get("file_size") or 0) > MAX_DOWNLOAD:
+            raise ValueError("file is larger than Telegram's 20 MB bot download limit")
+        try:
+            r = self.http.get(f"{self.file_base}/{info['file_path']}", timeout=300)
+            r.raise_for_status()
+        except httpx.HTTPError as e:
+            raise TransientError(f"telegram file download: {type(e).__name__}") from None
+        dest = Path(dest)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(r.content)
+        return dest
 
     def answer_callback(self, callback_id: str, text: str = "") -> None:
         self._call("answerCallbackQuery", {"callback_query_id": callback_id, "text": text})

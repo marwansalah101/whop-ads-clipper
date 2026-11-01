@@ -160,3 +160,35 @@ def generate_variants(duration: float, rms: np.ndarray, hop: float, cuts: list[f
             accepted.append(VariantSpec(start, end, round(peak_in, 2), round(val, 3), style,
                                         {"round": r, "shift": shift, "peak_score": round(val, 3)}))
     return accepted
+
+
+def story_moments(duration: float, rms: np.ndarray, hop: float, cuts: list[float], segments: list[Segment],
+                  max_moments: int, existing_peaks: Iterable[float] = (), min_gap_s: float = 60.0,
+                  window_s: float = 180.0) -> list[VariantSpec]:
+    """Story candidates: the strongest moments >= ``min_gap_s`` apart, each a window of up to
+    ``window_s`` (setup before the peak, payoff after) with a per-second intensity string."""
+    from ..story import intensity_string, moment_window
+
+    if max_moments <= 0 or duration <= 0:
+        return []
+    score = score_timeline(duration, hop, rms, cuts, segments)
+    existing = list(existing_peaks)
+    out: list[VariantSpec] = []
+    for peak, val in find_peaks(score, hop, min_distance_s=min_gap_s, top_k=max_moments * 3 + len(existing)):
+        if len(out) >= max_moments:
+            break
+        if any(abs(peak - p) < min_gap_s for p in existing):
+            continue
+        w0, w1 = moment_window(peak, duration, window_s)
+        per_s = int(round(1.0 / hop)) or 1
+        lvl = np.maximum(to_db(rms), -60.0) if len(rms) else np.zeros(0)
+        secs = []
+        for t in range(int(w0), int(math.ceil(w1))):
+            chunk = lvl[t * per_s:(t + 1) * per_s]
+            secs.append(float(chunk.mean()) if len(chunk) else 0.0)
+        lo = min(secs) if secs else 0.0
+        intensity = intensity_string([v - lo for v in secs])
+        out.append(VariantSpec(w0, w1, round(peak, 2), float(val), "story",
+                               {"intensity": intensity, "moment_peak": round(peak, 2)}))
+        existing.append(peak)
+    return out

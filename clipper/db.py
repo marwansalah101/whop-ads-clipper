@@ -16,11 +16,15 @@ from typing import Any, Iterable, Iterator, Optional
 
 log = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 6
 
 MIGRATIONS = [("posts", "public_at", "REAL"), ("posts", "live_at", "REAL"), ("posts", "submit_state", "TEXT"),
               ("posts", "submit_reminded_at", "REAL"), ("posts", "removed_at", "REAL"),
-              ("metrics", "age_hours", "REAL"), ("metrics", "data_json", "TEXT")]
+              ("metrics", "age_hours", "REAL"), ("metrics", "data_json", "TEXT"),
+              # v5: story edits (headline style)
+              ("clips", "segments_json", "TEXT"), ("clips", "ref_id", "TEXT"), ("clips", "render_style", "TEXT"),
+              # v6: owner approval before posting
+              ("clips", "owner_state", "TEXT"), ("clips", "owner_at", "REAL")]
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
@@ -101,6 +105,11 @@ CREATE TABLE IF NOT EXISTS clips (
     render_attempts INTEGER NOT NULL DEFAULT 0,
     rendered_at REAL,
     files_deleted_at REAL,
+    segments_json TEXT,                 -- story segments [{start,end,role,zoom,cx,cy}] (media-relative)
+    ref_id TEXT,                        -- style reference the selector followed
+    render_style TEXT,                  -- layout the current render_path was made with
+    owner_state TEXT,                   -- NULL (not needed) | pending | approved | rejected | regen
+    owner_at REAL,
     created_at REAL NOT NULL,
     updated_at REAL NOT NULL
 );

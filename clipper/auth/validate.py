@@ -71,8 +71,37 @@ def validate_all(cfg: AppConfig, db: Database, refresh: bool = True) -> list[Che
         out += check_twitch(cfg)
     # llm chain
     out += check_whisper(cfg)
+    out += check_render(cfg)
     out += check_llm(cfg)
     return out
+
+
+def check_render(cfg: AppConfig) -> list[CheckResult]:
+    """Headline style needs a text font, the colour emoji font and Pillow's raqm layout (ZWJ emoji)."""
+    if not any(c.effective_layout() == "headline" for c in cfg.active_campaigns()):
+        return []
+    from pathlib import Path
+
+    from .. import faces
+    from ..headline import EMOJI_FONT_CANDIDATES, TEXT_FONT_CANDIDATES, find_font
+
+    dirs = (Path(cfg.data_dir) / "fonts",)
+    text = find_font(cfg.render.headline_font, TEXT_FONT_CANDIDATES, dirs)
+    emoji = find_font(cfg.render.emoji_font, EMOJI_FONT_CANDIDATES)
+    try:
+        from PIL import features
+
+        raqm = bool(features.check("raqm"))
+    except ImportError:
+        raqm = False
+    face = faces.model_path(Path(cfg.data_dir), cfg.render.face_model)
+    ok = bool(text and emoji and raqm)
+    detail = (f"text font {Path(text).name if text else 'MISSING'}"
+              f"{'' if text and 'TikTok' in text else ' (TikTok Sans not installed: run install.sh)'}, "
+              f"emoji font {'ok' if emoji else 'MISSING (apt install fonts-noto-color-emoji)'}, "
+              f"raqm {'ok' if raqm else 'MISSING (apt install libraqm0)'}, "
+              f"face model {'ok' if face else 'missing (reaction zoom centres on the frame)'}")
+    return [CheckResult("headline", ok, detail)]
 
 
 def check_twitch(cfg: AppConfig, vods_fn=None) -> list[CheckResult]:

@@ -69,6 +69,7 @@ def build_report(db: Database, cfg: AppConfig, now: Optional[float] = None) -> l
         msgs.append("\n".join([
             "🔍 What works (mean score 0-100, scores are relative within each platform)",
             breakdown(pooled, "Edit style", lambda p: p.features["edit_style"], n),
+            breakdown(pooled, "Style ref", lambda p: p.features.get("ref_id"), n),
             breakdown(pooled, "Length", lambda p: p.features["length_bucket"], n),
             breakdown(pooled, "Slot (ET hour)", lambda p: None if p.features["et_hour"] is None else f"{p.features['et_hour']:02d}h", n),
             breakdown(pooled, "Weekday", lambda p: p.features["weekday"], n),

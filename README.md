@@ -150,7 +150,13 @@ Campaign fields:
 | `rules.banned_words` | rejected anywhere (transcript, hook, caption, tags) |
 | `rules.keep_original_audio` | `true`: audio is untouched (no loudnorm, no slow-mo) |
 | `facecam_crop`, `content_crop` | fractions `{x, y, w, h}` of the source frame. With a facecam crop, live clips use the split layout (facecam top, gameplay bottom) |
-| `layout` | `auto` / `split` / `center_crop` / `blur_fit` |
+| `layout` | `auto` (= `headline`, the story style) / `split` / `center_crop` / `blur_fit` |
+| `captions` | `off` (default) or `words`: 2–4 word cards in the lower third, transcribed from the finished clip |
+| `people` | real names headlines may use (e.g. `["Marlon", "Lacy"]`). Names are never invented |
+| `brief` | the campaign brief from the Whop page; it goes into the selector prompt |
+| `caption_format` | `disclosure_tag` (e.g. `#ad`), `disclosure_own_line` (default true: the tag is its own line right after the caption text), `max_extra_hashtags` (beyond `required_tags`), `required_mentions` (e.g. `["@brand"]`), `caption_examples`, `hook_examples` (style examples, never copied). Captions are validated; a failing one is regenerated once, else the clip is dropped |
+| `max_reposts` | how many clips may come from the same source moment (overlapping range); default 1 |
+| `require_approval` | approve each rendered clip in Telegram before it's queued. Default: on until 10 clips of the campaign are approved, then off. `true`/`false` to force |
 | `max_clips_per_day` | clips produced per campaign per day (owner time zone) |
 | `max_variants` | file mode: total distinct variants per source (default 12) |
 | `submit_window_sensitive` | post only while you are awake (Cairo 09:00–01:00), so you can submit quickly |
@@ -493,6 +499,14 @@ Some campaigns require you to submit a post on Whop **within 30 minutes of it go
 
   It's followed by the **daily summary**: per campaign, clips made, posted, submitted, missed deadlines, views and
   estimated earnings, plus the weekly audience country split.
+* **Approving clips** (`require_approval`): each rendered clip arrives as the video plus its headline, segment list
+  and caption, with **✅ Approve**, **❌ Reject** and **🔁 New headline**. Only approved clips enter the ready queue.
+  New headline writes a different one (same rules), re-renders and asks again. `/approvals` lists what's waiting.
+* **Style references:** send or forward a video with the caption `/addref <notes>` (or reply `/addref` to a video,
+  or send `/addref` and then the video). The worker measures it (duration, scene cuts, a 4-frame keyframe strip,
+  OCR of the headline), the LLM drafts an entry, and you get it with **Approve/Reject**. Telegram bots can only
+  download 20 MB; for bigger files run `python -m clipper addref <file> --notes "..."` on the server. Every week your
+  top-scoring headline-style posts are added as refs too (`source: own`, max 30 refs; manual refs are never dropped).
 * **Commands:**
   * `/available` and `/stop`
   * `/status`: availability, queues, paused platforms, service heartbeats
@@ -500,6 +514,7 @@ Some campaigns require you to submit a post on Whop **within 30 minutes of it go
   * `/stats`: the performance report on demand
   * `/summary`
   * `/pause <platform>` and `/resume <platform>`
+  * `/approvals`, `/addref [notes]`
 * **Alerts:**
   * token or refresh failures (the platform is paused; clips are kept)
   * capture down for more than 10 min while a streamer is live
@@ -559,9 +574,30 @@ Some campaigns require you to submit a post on Whop **within 30 minutes of it go
 6. The window from −40 s to +20 s is copied out right away.
 7. Windows that ad breaks or reconnects cut below 80 % are dropped.
 
+**Story editing** (layout `auto`/`headline`, the default)
+
+1. File sources: the strongest moments at least 60 s apart, each a window of up to 3 min. Live: the captured window.
+   Each candidate carries a per-second chat/audio intensity string.
+2. The selector (codex) gets the timestamped transcript and the intensity, and returns 2–6 segments
+   `[{start, end, role}]` (setup → escalation → payoff), a headline and the `ref_id` of the style it followed.
+   * Segments must be in source order, not overlap, be at least 1.2 s each, and total 15–25 s (campaign min/max wins).
+   * Headline: who + what + optional twist, 6–16 words, names only from `people`, 1–2 of 💀 😭 🙏 😂 🔥 😳 ❤️‍🩹 at
+     the end, at most one CAPS word, quotes allowed, no vague hooks.
+   * A candidate that breaks a rule is regenerated once with its problems listed; if it still fails it is dropped.
+   * Without an LLM, the heuristic keeps the speech around the peak (dead air cut) and uses a quote headline.
+3. Cuts are refined: silence at segment edges is trimmed (energy VAD) and cuts snap to word boundaries ±80 ms.
+4. `reaction` segments are zoomed 1.25–1.4× (centred on a face when the YuNet model finds one), a final `reveal` is
+   0.85×, everything else 1.0. The clip ends on the payoff.
+
 **Render** (ffmpeg, 1080×1920, `-threads 2`, one at a time)
 
-* Layout is split (facecam top, gameplay bottom), center crop, or a blurred-background fit.
+* **Headline style:** blurred, 15 % darker fill; the video full width (16:9 → 1080×608) centred at 52 % height; the
+  headline as white rounded boxes with black TikTok Sans SemiBold text (and colour emoji), its bottom 20 px over the
+  top of the video, shown for the whole clip. Hard cuts with a 2-frame audio crossfade. libx264 CRF 18 medium high
+  profile, AAC 192k, fps ≤ 60.
+* **Captions** (`captions: words`): the finished clip's audio is transcribed again (small.en, word timestamps, VAD)
+  and shown as 2–4 word cards. Source-chunk timestamps are never reused, so captions can't drift.
+* Older layouts: split (facecam top, gameplay bottom), center crop, or a blurred-background fit.
 * The hook is shown for the first 3 s. Word-by-word captions with highlighting are burned in from the whisper word timestamps.
 * Audio goes through loudnorm to −14 LUFS unless `keep_original_audio` is set.
 * The bitrate is capped so files fit Telegram's 50 MB.
@@ -572,6 +608,42 @@ Some campaigns require you to submit a post on Whop **within 30 minutes of it go
 * Dedupe against all your own clips:
   * transcript similarity > 0.8, or
   * an overlapping source range with the same edit style. That means a start less than 5 s apart, or more than 75 % overlap.
+
+### Style knowledge base
+
+`style_refs/style_refs.yaml` (in the repo) holds the house style (`style_defaults`), the `headline_rules` and the
+manual reference posts, with their keyframe strips next to it. Runtime additions (`/addref` drafts, approved refs,
+weekly own posts) go to `data/refs/refs_local.yaml`; raw reference videos stay in `data/refs/videos` (not in git).
+For story candidates the selector prompt gets the style defaults, the headline rules and the 3 refs most similar to
+the batch; the `ref_id` it followed is stored on the clip, and the weekly report scores each ref.
+
+### Rebuilding clips in the new style
+
+```bash
+python -m clipper rerender --campaign <name> --dry-run   # list what would change
+python -m clipper rerender --campaign <name>             # regenerate segments + headline, worker re-renders
+```
+
+Only clips that were never posted are rebuilt: a clip with any post publishing, published, pending public or handed
+off is never touched, so nothing is posted twice. Unposted queue entries are removed and re-created after the new
+render. `--all` also rebuilds clips that are already in the headline style.
+
+### Operations notes
+
+* **Sources follow the config.** Removing a campaign or source from `config.yaml` marks its rows `removed`: they are
+  never downloaded or analysed again. Re-adding it reactivates the row.
+* **Local paths are processed in place** (no copy into `data/sources/`).
+* **Downloads** are the best ≤1080p at any fps.
+  * `source.max_duration: <seconds>` downloads only the start of a long video.
+  * A download is aborted, with an alert, if free disk is under 5 GB or under twice the expected size.
+  * Leftover `.part`/`.ytdl`/`Frag` files of sources that won't resume are deleted when the worker starts.
+* **Restarts are graceful.** On SIGTERM the worker stops yt-dlp, ffmpeg and whisper within seconds, and the interrupted
+  item resumes on the next start.
+* **`/status`** shows what the worker is doing, for example
+  `worker: render 42% (clip 17 (campaign)), heartbeat 0 min ago`.
+  * The "service has not reported" alert for the worker or poster fires only after 15 min without a heartbeat,
+    **and** only when no heavy job is running.
+* **Tool paths:** streamlink and yt-dlp resolve from the venv first; `install.sh` links them into `/usr/local/bin`.
 
 ### Troubleshooting: transcription fails with `open() got an unexpected keyword argument 'metadata_errors'`
 

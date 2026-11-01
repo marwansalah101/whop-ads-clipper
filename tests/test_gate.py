@@ -56,9 +56,13 @@ def test_dedupe_range_and_transcript(db, video60):
     # same style, start shift < 5s => duplicate
     r = gate_clip(db, cfg, add_clip(db, cid, video60, 3, 18, text="unrelated words entirely here now ok yes"), cfg.campaigns[0])
     assert "overlapping range" in r.reason
-    # different style, same range => allowed (style variant)
-    assert gate_clip(db, cfg, add_clip(db, cid, video60, 0, 15, style="punch_in",
-                                       text="alpha beta gamma delta epsilon zeta eta theta iota kappa"), cfg.campaigns[0]).ok
+    # different style, same range: a repost of the same moment -> only allowed when max_reposts > 1
+    variant = add_clip(db, cid, video60, 0, 15, style="punch_in", text="alpha beta gamma delta epsilon zeta eta theta iota kappa")
+    r = gate_clip(db, cfg, variant, cfg.campaigns[0])
+    assert not r.ok and "max_reposts 1" in r.reason
+    cfg.campaigns[0].max_reposts = 2
+    assert gate_clip(db, cfg, variant, cfg.campaigns[0]).ok
+    cfg.campaigns[0].max_reposts = 1
     # other source with near-identical transcript => duplicate
     r = gate_clip(db, cfg, add_clip(db, cid, video60, 30, 45, source_key="file:2",
                                     text="alpha beta gamma delta epsilon zeta eta theta iota lambda"), cfg.campaigns[0])

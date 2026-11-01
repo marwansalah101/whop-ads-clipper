@@ -121,6 +121,39 @@ def cmd_twitch_vods(args) -> int:
     return 0
 
 
+def cmd_rerender(args) -> int:
+    """Rebuild a campaign's unposted clips in the headline/story style (the worker renders them)."""
+    from .rerender import rerender_campaign
+
+    cfgm, db = _init("rerender", args.config)
+    stats = rerender_campaign(db, cfgm.get(), args.campaign, include_restyled=args.all, dry_run=args.dry_run,
+                              limit=args.limit)
+    if args.dry_run:
+        print(f"{stats['eligible']} clip(s) would be rebuilt: {stats.get('clip_ids')}; "
+              f"{stats['skipped_posted']} already posted (never touched)")
+    else:
+        print(f"rebuilt {stats['rebuilt']} of {stats['eligible']} clip(s) via {stats['selector']}; "
+              f"{stats['kept_old']} left unchanged; {stats['skipped_posted']} already posted (never touched). "
+              "The worker re-gates and renders them.")
+    return 0
+
+
+def cmd_addref(args) -> int:
+    """Analyse a reference video and draft a style ref (status draft; approve it in Telegram)."""
+    import yaml
+
+    from .style_kb import add_draft
+
+    cfgm, db = _init("addref", args.config)
+    if not Path(args.video).is_file():
+        print(f"no such file: {args.video}", file=sys.stderr)
+        return 1
+    entry = add_draft(db, cfgm.get(), args.video, args.notes or "")
+    print(yaml.safe_dump(entry, allow_unicode=True, sort_keys=False))
+    print(f"draft {entry['id']} saved to data/refs/refs_local.yaml; Approve/Reject it in Telegram.")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="clipper")
     p.add_argument("-c", "--config", default=str(default_config_path()))
@@ -135,6 +168,16 @@ def main(argv: list[str] | None = None) -> int:
     tv.add_argument("channel")
     tv.add_argument("--limit", type=int, default=10)
     tv.set_defaults(fn=cmd_twitch_vods)
+    ar = sub.add_parser("addref", help="draft a style reference from a video (approve it in Telegram)")
+    ar.add_argument("video")
+    ar.add_argument("--notes", default="")
+    ar.set_defaults(fn=cmd_addref)
+    rr = sub.add_parser("rerender", help="rebuild unposted clips in the headline/story style")
+    rr.add_argument("--campaign", required=True)
+    rr.add_argument("--all", action="store_true", help="also rebuild clips already in the headline style")
+    rr.add_argument("--dry-run", action="store_true")
+    rr.add_argument("--limit", type=int, default=None)
+    rr.set_defaults(fn=cmd_rerender)
     b = sub.add_parser("bench", help="time each heavy stage and report peak RSS")
     b.add_argument("--skip-whisper", action="store_true")
     b.add_argument("--seconds", type=int, default=60, help="synthetic source length")

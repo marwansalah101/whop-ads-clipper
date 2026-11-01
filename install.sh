@@ -59,7 +59,9 @@ log "System packages"
 $SUDO apt-get update -y
 $SUDO DEBIAN_FRONTEND=noninteractive apt-get install -y ca-certificates curl git \
   ffmpeg fonts-dejavu-core build-essential pkg-config sqlite3 \
-  python3 python3-venv python3-dev
+  python3 python3-venv python3-dev \
+  fonts-inter fonts-noto-color-emoji libraqm0 libfribidi0 libharfbuzz0b \
+  tesseract-ocr
 python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 12) else 1)' \
   || { echo "need Python >= 3.12 (Ubuntu 24.04 ships 3.12); found $(python3 -V)" >&2; exit 1; }
 echo "python: $(python3 -V)   ffmpeg: $(ffmpeg -version | head -n1 | cut -d' ' -f3)"
@@ -98,6 +100,11 @@ cd "$DIR"
 .venv/bin/pip install --upgrade pip wheel
 .venv/bin/pip install -r requirements.txt
 
+log "Expose venv tools on the system PATH (cron, interactive shells)"
+for t in streamlink yt-dlp; do
+  [ -x "$DIR/.venv/bin/$t" ] && $SUDO ln -sf "$DIR/.venv/bin/$t" "/usr/local/bin/$t"
+done
+
 log "Directories, config and secrets files"
 mkdir -p data tokens
 chmod 700 data tokens
@@ -112,6 +119,28 @@ from faster_whisper import WhisperModel
 WhisperModel("base.en", device="cpu", compute_type="int8", download_root="data/models")
 print("whisper model ready")
 PY
+
+log "Headline fonts (TikTok Sans, OFL; Inter SemiBold is the fallback) and the face model"
+FONT_DIR=/usr/local/share/fonts/tiktok-sans
+if [ ! -s "$FONT_DIR/TikTokSans.ttf" ]; then
+  $SUDO mkdir -p "$FONT_DIR"
+  $SUDO curl -fsSL -o "$FONT_DIR/TikTokSans.ttf" \
+    "https://raw.githubusercontent.com/google/fonts/main/ofl/tiktoksans/TikTokSans%5Bopsz,slnt,wdth,wght%5D.ttf" \
+    && $SUDO fc-cache -f >/dev/null 2>&1 || warn "TikTok Sans download failed; headlines use Inter SemiBold"
+fi
+mkdir -p data/models
+YUNET=data/models/face_detection_yunet_2023mar.onnx
+YUNET_SHA=8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4
+if ! echo "$YUNET_SHA  $YUNET" | sha256sum -c --status 2>/dev/null; then
+  # media.githubusercontent.com serves the Git LFS object (raw.githubusercontent.com only has the pointer)
+  curl -fsSL -o "$YUNET" \
+    "https://media.githubusercontent.com/media/opencv/opencv_zoo/main/models/face_detection_yunet/face_detection_yunet_2023mar.onnx" \
+    && echo "$YUNET_SHA  $YUNET" | sha256sum -c --status \
+    || { rm -f "$YUNET"; warn "YuNet face model download failed; reaction zooms centre on the frame instead of a face"; }
+fi
+[ -n "${SUDO_USER:-}" ] && chown -R "$RUN_USER:$RUN_USER" "$DIR/data/models"
+sudo -u "$RUN_USER" "$DIR/.venv/bin/python" -c "from PIL import features; import sys; \
+sys.exit(0 if features.check('raqm') else 1)" || warn "Pillow has no raqm layout: emoji/ZWJ headlines may render wrong"
 
 log "systemd units"
 for f in systemd/clipper-*.service systemd/clipper.target; do

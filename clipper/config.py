@@ -88,6 +88,7 @@ class Rules(_Base):
 class FileSource(_Base):
     url: Optional[str] = None
     path: Optional[str] = None
+    max_duration: Optional[float] = Field(default=None, gt=0)  # seconds; only the first N s are downloaded
 
     @model_validator(mode="after")
     def _one(self) -> "FileSource":
@@ -105,6 +106,16 @@ class TwitchSource(_Base):
         return [s.strip().lower().lstrip("#") for s in v]
 
 
+class CaptionFormat(_Base):
+    """How post captions must look (validated; a failing caption is regenerated once, else the clip is dropped)."""
+    disclosure_tag: Optional[str] = None      # e.g. "#ad" or "Sponsored by @brand"
+    disclosure_own_line: bool = True          # the tag sits on its own line right after the caption text
+    max_extra_hashtags: Optional[int] = Field(default=None, ge=0)  # hashtags beyond rules.required_tags
+    required_mentions: list[str] = Field(default_factory=list)     # e.g. ["@brand"], must appear in the caption
+    caption_examples: list[str] = Field(default_factory=list)      # good captions (few-shot, never copied)
+    hook_examples: list[str] = Field(default_factory=list)         # good headlines/hooks (few-shot)
+
+
 class Campaign(_Base):
     name: str = Field(min_length=1)
     campaign_url: str
@@ -118,13 +129,28 @@ class Campaign(_Base):
     rules: Rules = Field(default_factory=Rules)
     facecam_crop: Optional[Crop] = None
     content_crop: Optional[Crop] = None
-    layout: Literal["auto", "split", "center_crop", "blur_fit"] = "auto"
+    layout: Literal["auto", "headline", "split", "center_crop", "blur_fit"] = "auto"  # auto = headline
+    captions: Literal["off", "words"] = "off"   # words: re-transcribe the final clip, 2-4 word cards, lower third
+    people: list[str] = Field(default_factory=list)  # real names allowed in headlines (never invented)
+    brief: str = ""                                    # campaign brief from the Whop page (goes into the prompt)
+    caption_format: CaptionFormat = Field(default_factory=CaptionFormat)
+    max_reposts: int = Field(default=1, ge=1)          # clips per source moment (overlapping range)
+    # owner approves each rendered clip in Telegram before it is queued; None = on until 10 clips are approved
+    require_approval: Optional[bool] = None
     max_clips_per_day: int = Field(default=6, ge=0)
     max_variants: int = Field(default=12, ge=1)
     submit_window_sensitive: bool = False
     submit_deadline_min: int = Field(default=30, ge=5)  # Whop submission deadline after the post goes live
     edit_styles: list[str] = Field(default_factory=lambda: list(EDIT_STYLES))
     extra_hashtags: list[str] = Field(default_factory=list)
+
+    @field_validator("captions", mode="before")
+    @classmethod
+    def _captions(cls, v: Any) -> Any:
+        """YAML reads a bare ``off``/``on`` as a boolean."""
+        if isinstance(v, bool):
+            return "words" if v else "off"
+        return v
 
     @field_validator("edit_styles")
     @classmethod
@@ -156,11 +182,8 @@ class Campaign(_Base):
         return TwitchSource(**self.source)
 
     def effective_layout(self) -> str:
-        if self.layout != "auto":
-            return self.layout
-        if self.source_mode == "live_twitch" and self.facecam_crop is not None:
-            return "split"
-        return "center_crop" if self.source_mode == "live_twitch" else "blur_fit"
+        """``auto`` is the "headline" style (blurred fill + full-width foreground + headline box)."""
+        return "headline" if self.layout == "auto" else self.layout
 
     def styles(self) -> list[str]:
         styles = list(self.edit_styles)
@@ -254,6 +277,7 @@ class LLMCfg(_Base):
         default_factory=lambda: ["codex_exec", "heuristic"])
     batch_interval_min: int = Field(default=30, ge=1)
     max_batch: int = Field(default=40, ge=1)
+    max_story_batch: int = Field(default=12, ge=1)   # story candidates per call (~4k chars of transcript each)
     codex: CodexCfg = Field(default_factory=CodexCfg)
     anthropic: AnthropicCfg = Field(default_factory=AnthropicCfg)
 
@@ -295,6 +319,24 @@ class RenderCfg(_Base):
     hook_seconds: float = 3.0
     caption_words_per_line: int = 3
     timeout_s: int = 1800
+    # "headline" style
+    headline_font: Optional[str] = None     # path; default: TikTok Sans SemiBold, then Inter SemiBold, then DejaVu Bold
+    emoji_font: Optional[str] = None        # path; default: Noto Color Emoji
+    headline_size: int = 52
+    headline_max_chars: int = 26
+    headline_max_lines: int = 3
+    fg_center: float = 0.52                 # foreground vertical centre (fraction of height)
+    fg_max_height: int = 1200
+    bg_darken: float = 0.15
+    bg_blur_sigma: float = 40.0
+    story_crf: int = 18
+    story_preset: str = "medium"
+    story_audio_k: int = 192
+    max_fps: int = 60
+    reaction_zoom: float = 1.3
+    reveal_zoom: float = 0.85
+    captions_model: str = "small.en"
+    face_model: Optional[str] = None        # YuNet onnx; default data/models/face_detection_yunet_2023mar.onnx
 
 
 class GateCfg(_Base):
@@ -417,6 +459,7 @@ class OpsCfg(_Base):
     keep_rendered_days: int = 7
     queue_stuck_h: float = 6.0
     capture_down_min: float = 10.0
+    service_stale_min: float = 15.0      # worker/poster: alert only after this long without a heartbeat AND idle
     alert_cooldown_h: float = 6.0
     log_max_mb: int = 10
     log_backups: int = 5

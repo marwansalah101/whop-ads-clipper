@@ -166,13 +166,19 @@ class SubprocessWhisperTranscriber:
             pkg_root = str(Path(__file__).resolve().parent.parent)
             env["PYTHONPATH"] = pkg_root + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
             t0 = time.monotonic()
-            proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, env=env)
+            from . import proc as procmod
+
+            proc = procmod.popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, env=env)
             try:
                 _, err = proc.communicate(timeout=self.cfg.timeout_s)
             except subprocess.TimeoutExpired:
                 proc.kill()
                 proc.communicate()
                 raise RuntimeError(f"whisper job timed out after {self.cfg.timeout_s}s") from None
+            finally:
+                procmod._forget(proc)
+            if proc.returncode != 0 and procmod.shutdown_requested():
+                raise procmod.Interrupted("whisper job stopped for shutdown")
             if proc.returncode != 0:
                 tail = (err or b"").decode("utf-8", "replace").strip()[-800:]
                 if proc.returncode < 0:

@@ -12,6 +12,7 @@ from typing import Callable, Optional
 from .. import media
 from ..alerts import alert, clear_alert
 from ..config import AppConfig, ConfigManager
+from ..story import intensity_string
 from ..db import Database, dumps
 from ..detect.spikes import Spike, SpikeDetector
 from ..errors import AuthError, TransientError
@@ -124,6 +125,14 @@ class StreamerMonitor:
             live_names = {s.path.name for s in self.buffer.segments()}
             self.processed &= live_names
 
+    def intensity(self, t0: float, t1: float) -> str:
+        """0-9 per second over [t0, t1) (epoch): chat messages/s (70 %) + audio level (30 %)."""
+        secs = range(int(t0), int(t1))
+        chat = [self.detector.counts.get(t, 0) for t in secs]
+        audio = [self.detector.audio.get(t, 0.0) for t in secs]
+        cmax, amax = max(chat or [0]) or 1, max(audio or [0.0]) or 1.0
+        return intensity_string([0.7 * c / cmax + 0.3 * a / amax for c, a in zip(chat, audio)])
+
     def _on_spike(self, spike: Spike, campaign_ids: list[int]) -> list[int]:
         live = self.cfg.live
         t0, t1 = spike.peak - live.pre_s, spike.peak + live.post_s
@@ -148,11 +157,17 @@ class StreamerMonitor:
                    "coverage": round(coverage, 3)}
         ids = []
         for cid in campaign_ids:
+            name = self.db.campaign_name(cid)
+            camp = self.cfg.campaign(name) if name else None
+            story = camp is not None and camp.effective_layout() == "headline"
+            sig = dict(signals)
+            if story:  # per-second chat/audio intensity for the story editor
+                sig["intensity"] = self.intensity(media_start + win_start, media_start + win_end)
             ids.append(self.db.insert(
                 "candidates", campaign_id=cid, source_key=f"twitch:{self.login}", streamer=self.login,
                 media_path=str(path), media_offset=media_start, win_start=round(win_start, 2), win_end=round(win_end, 2),
-                peak_t=round(spike.peak - media_start, 2), score=spike.score, edit_style="standard",
-                signals_json=dumps(signals), status="new",
+                peak_t=round(spike.peak - media_start, 2), score=spike.score, edit_style="story" if story else "standard",
+                signals_json=dumps(sig), status="new",
             ))
         log.info("%s spike z=%.1f boost=%s -> candidates %s", self.login, spike.z, spike.audio_boost, ids)
         return ids

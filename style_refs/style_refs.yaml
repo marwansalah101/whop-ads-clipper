@@ -1,0 +1,73 @@
+# Style reference library for clipper.
+# Each entry describes a high-performing clip-page post: what it shows, how it's edited, and the headline.
+# The selector (codex) gets `headline` + `story` + `edit` of the most relevant refs as few-shot examples.
+# Keyframe strips live next to this file (refN.jpg). Raw videos stay out of git.
+
+style_defaults:
+  layout: headline            # blurred fill background + full-width 16:9 foreground
+  foreground_zoom: 1.0-1.35
+  headline_box: white rounded per-line boxes, black semibold text, centered, 2-3 lines, overlaps top edge of video
+  captions: off
+  music: none (original audio only)
+  length_s: 15-25
+  ending: cut on the payoff, no lingering
+
+refs:
+  - id: ref1
+    keyframes: ref1.jpg
+    source_type: streamer room / IRL stunt with robot
+    headline: "WestCOL's ROBOT punched him mid-dance… then things got WORSE 💀😭"
+    headline_pattern: "<Name>'s <THING> <action> mid-<activity>… then things got <CAPS WORD> <emoji><emoji>"
+    story: dance with robot starts -> robot swings -> reaction from streamer -> robot falls over (payoff)
+    edit:
+      duration_s: 25
+      cuts: 10            # ~1 cut every 2 s, dead time removed
+      zoom: wide for action, punch-in on reactions (guy by the fireplace)
+      ending: robot on the floor
+    why_it_works: escalating mini-story, twist promised in headline, fast pacing
+
+  - id: ref2
+    keyframes: ref2.jpg
+    source_type: streamer duo, IRL room stream with chat overlay
+    headline: "Marlon got scared seeing Lacy's water bottle fly on the screen 😭🙏"
+    headline_pattern: "<Name> got <reaction> seeing <Name>'s <object> <unexpected thing> 😭🙏"
+    story: streamers sitting and talking -> object flies on screen -> scared reaction
+    edit:
+      duration_s: 21
+      cuts: 1-3
+      zoom: wide stream view; last seconds zoom OUT to full stream screen with chat as proof
+      ending: reveal of the screen moment the headline mentions
+    why_it_works: names both people, describes the exact moment, ending proves the headline
+
+  - id: ref3
+    keyframes: ref3.jpg
+    source_type: single streamer talking to camera
+    headline: "\"Why you always talking?\" ❤️‍🩹"
+    headline_pattern: "\"<quote said in the clip>\" <emoji>"
+    story: one continuous emotional/funny reaction to a question
+    edit:
+      duration_s: 15
+      cuts: 0
+      zoom: single static framing
+      style_variant: white text with dark shadow, NO box, placed over the top of the video
+    why_it_works: the quote is the hook; relatable, no context needed
+
+  - id: ref4
+    keyframes: ref4.jpg
+    source_type: creator challenge stream (subscriber milestone counter on screen)
+    headline: null          # no added headline; on-screen counter from the original stream carries the stakes
+    story: eats extreme spicy chocolate while subscriber count ticks to 95,000 -> pain reaction escalates
+    edit:
+      duration_s: 19
+      cuts: 1-2
+      zoom: original webcam framing kept
+      ending: peak pain reaction
+    why_it_works: visible stakes (counter) + escalating reaction, no text needed
+
+headline_rules:
+  - who + what happened + optional twist, 6-16 words
+  - use real names from campaign.people; never invent names
+  - 1-2 emojis at the end from 💀 😭 🙏 😂 🔥 😳 ❤️‍🩹
+  - at most ONE word in CAPS for emphasis
+  - quote format allowed when one line said in the clip is the hook
+  - no vague hooks ("Confidence left the chat"), no false claims

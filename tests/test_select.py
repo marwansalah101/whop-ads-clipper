@@ -127,7 +127,8 @@ def test_run_selection_falls_back_to_heuristic_and_alerts(db):
     prov = FakeProvider(["garbage", "still garbage"])
     stats = run_selection(db, cfg, provider_factory=lambda c: prov, now=1_700_000_000)
     assert stats["selector"] == "heuristic-fallback"
-    assert stats["kept"] == 2 and stats["dropped"] == 1
+    assert stats["kept"] == 2 and stats["dropped"] == 0 and stats["deferred"] == 1  # over quota: waits, not dropped
+    assert db.scalar("SELECT COUNT(*) FROM candidates WHERE status = 'ready'") == 1
     assert db.scalar("SELECT COUNT(*) FROM notifications WHERE kind='alert'") == 1
     clip = db.one("SELECT * FROM clips ORDER BY id LIMIT 1")
     assert clip["word_count"] > 0 and json.loads(clip["hashtags_json"])[0] == "#Tag"
@@ -142,7 +143,8 @@ def test_run_selection_with_llm(db):
     cfg.campaigns[0].rules.required_text = []
     prov = FakeProvider([json.dumps(resp)])
     stats = run_selection(db, cfg, provider_factory=lambda c: prov)
-    assert stats == {"candidates": 3, "kept": 1, "dropped": 2, "selector": "fake"}
+    assert {k: stats[k] for k in ("candidates", "kept", "dropped", "deferred", "selector")} == \
+        {"candidates": 3, "kept": 1, "dropped": 2, "deferred": 0, "selector": "fake"}
     clip = db.one("SELECT * FROM clips")
     assert (clip["start"], clip["end"], clip["selector"]) == (2, 14, "fake")
 

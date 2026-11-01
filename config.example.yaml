@@ -177,6 +177,7 @@ campaigns:
       caption_examples: []
       hook_examples: []
     max_reposts: 1               # clips per source moment
+    candidate_every_min: 8       # headline style: ~1 candidate moment per 8 min of source (min max_variants)
     require_approval: null       # null = approve in Telegram until 10 clips are approved; true/false to force
     max_clips_per_day: 4
     max_variants: 12

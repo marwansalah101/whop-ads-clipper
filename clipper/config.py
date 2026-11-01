@@ -135,6 +135,8 @@ class Campaign(_Base):
     brief: str = ""                                    # campaign brief from the Whop page (goes into the prompt)
     caption_format: CaptionFormat = Field(default_factory=CaptionFormat)
     max_reposts: int = Field(default=1, ge=1)          # clips per source moment (overlapping range)
+    # headline/story campaigns: about one candidate moment per N minutes of source (never fewer than max_variants)
+    candidate_every_min: float = Field(default=8.0, ge=3.0, le=30.0)
     # owner approves each rendered clip in Telegram before it is queued; None = on until 10 clips are approved
     require_approval: Optional[bool] = None
     max_clips_per_day: int = Field(default=6, ge=0)

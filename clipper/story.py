@@ -19,6 +19,7 @@ MAX_SEGMENTS = 6
 MIN_SEGMENTS = 2
 SNAP_S = 0.08
 MOMENT_MAX_S = 180.0
+GROW_PAYOFF_S, GROW_SETUP_S, GROW_GAP_S = 2.0, 3.0, 2.0   # repair never adds more than this around the cuts
 
 
 @dataclass
@@ -56,10 +57,10 @@ def story_range(min_s: float, max_s: float) -> tuple[float, float]:
 
 
 def validate_segments(segs: Sequence[StorySegment], win_start: float, win_end: float, min_s: float,
-                      max_s: float) -> list[str]:
+                      max_s: float, min_segments: int = MIN_SEGMENTS) -> list[str]:
     probs: list[str] = []
-    if not MIN_SEGMENTS <= len(segs) <= MAX_SEGMENTS:
-        probs.append(f"{len(segs)} segments (need {MIN_SEGMENTS}-{MAX_SEGMENTS})")
+    if not min_segments <= len(segs) <= MAX_SEGMENTS:
+        probs.append(f"{len(segs)} segments (need {min_segments}-{MAX_SEGMENTS})")
     prev_end = -1e9
     for i, s in enumerate(segs):
         if s.role not in ROLES:
@@ -76,6 +77,120 @@ def validate_segments(segs: Sequence[StorySegment], win_start: float, win_end: f
     if not lo - 0.3 <= tot <= hi + 0.3:
         probs.append(f"total {tot:.1f}s outside {lo:.0f}-{hi:.0f}s")
     return probs
+
+
+# ------------------------------------------------------------------------------ repair
+def repair_segments(segs: Sequence[StorySegment], win_start: float, win_end: float, min_s: float,
+                    max_s: float) -> tuple[list[StorySegment], list[str]]:
+    """Fix what LLMs get wrong before judging: order, overlaps, slivers, too many pieces, and a total
+    a few seconds outside the target (LLMs add up badly).  Returns (segments, notes of what changed).
+
+    Too long: the setup start moves forward, then middle segments shorten from their start, then
+    middle segments are dropped; the payoff (last segment) is never cut.  Too short: the payoff end
+    extends into the window, then the setup start moves back, then middle segments extend forward.
+    """
+    notes: list[str] = []
+    out = [StorySegment(max(win_start, x.start), min(win_end, x.end), x.role, x.zoom, x.cx, x.cy)
+           for x in sorted(segs, key=lambda x: x.start)]
+    if [x.start for x in segs] != sorted(x.start for x in segs):
+        notes.append("reordered")
+    fixed: list[StorySegment] = []
+    for x in out:
+        if fixed and x.start < fixed[-1].end:
+            x.start = fixed[-1].end
+            notes.append("overlap removed")
+        if x.length >= 0.3:
+            fixed.append(x)
+    while len(fixed) > MAX_SEGMENTS:  # merge the two pieces with the smallest gap
+        i = min(range(len(fixed) - 1), key=lambda k: fixed[k + 1].start - fixed[k].end)
+        fixed[i] = StorySegment(fixed[i].start, fixed[i + 1].end, fixed[i].role, fixed[i].zoom, fixed[i].cx, fixed[i].cy)
+        del fixed[i + 1]
+        notes.append("merged pieces")
+    for i, x in enumerate(fixed):  # slivers: grow into free space, else merge into the neighbour later
+        if x.length < MIN_SEG_S:
+            room_after = (fixed[i + 1].start if i + 1 < len(fixed) else win_end) - x.end
+            x.end += min(room_after, MIN_SEG_S - x.length)
+            room_before = x.start - (fixed[i - 1].end if i else win_start)
+            x.start -= min(room_before, max(0.0, MIN_SEG_S - x.length))
+            notes.append("short segment extended")
+    fixed = [x for x in fixed if x.length >= MIN_SEG_S - 1e-6]
+    if not fixed:
+        return [], notes
+    lo, hi = story_range(min_s, max_s)
+    tot = total_length(fixed)
+    if tot > hi:
+        excess = tot - hi + 0.05
+        order = [0] + list(range(1, len(fixed) - 1))  # setup first, then middles; never the payoff
+        for i in order:
+            if excess <= 0 or len(fixed) < 2:
+                break
+            cut = min(excess, fixed[i].length - MIN_SEG_S)
+            if cut > 0:
+                fixed[i].start += cut
+                excess -= cut
+        while excess > 0 and len(fixed) > 2:  # still too long: drop the weakest middle piece
+            mid = min(range(1, len(fixed) - 1), key=lambda k: fixed[k].length)
+            excess -= fixed[mid].length
+            del fixed[mid]
+        if excess > 0:  # two pieces left: shorten the payoff from its start as a last resort
+            last = fixed[-1]
+            last.start += min(excess, last.length - MIN_SEG_S)
+        notes.append(f"total {tot:.1f}s trimmed to {total_length(fixed):.1f}s")
+    elif tot < lo and lo - tot <= GROW_PAYOFF_S + GROW_SETUP_S + GROW_GAP_S * (len(fixed) - 1):
+        # only small shortfalls: growing more would invent footage the selector never chose
+        need = lo - tot + 0.05
+        last = fixed[-1]
+        grow = min(need, win_end - last.end, GROW_PAYOFF_S)
+        last.end += grow
+        need -= grow
+        first = fixed[0]
+        grow = min(need, first.start - win_start, GROW_SETUP_S)
+        first.start -= grow
+        need -= grow
+        for i in range(len(fixed) - 1):
+            if need <= 0:
+                break
+            grow = min(need, fixed[i + 1].start - fixed[i].end, GROW_GAP_S)
+            fixed[i].end += grow
+            need -= grow
+        notes.append(f"total {tot:.1f}s extended to {total_length(fixed):.1f}s")
+    for x in fixed:
+        x.start, x.end = round(x.start, 3), round(x.end, 3)
+    return fixed, notes
+
+
+def best_single_window(win_start: float, win_end: float, words: Sequence[Word], min_s: float, max_s: float,
+                       end_at: Optional[float] = None, peak: Optional[float] = None) -> Optional[StorySegment]:
+    """Best continuous 15-25 s piece (campaign min/max wins) for the single-segment fallback.
+
+    With ``end_at`` (the selector's payoff end) the piece ends there, so its headline still fits.
+    Otherwise the piece with the most speech wins, preferring one that contains the peak, and it ends
+    after a sentence-ending word when one is close.  None if the window is shorter than ``min_s``.
+    """
+    lo, hi = story_range(min_s, max_s)
+    avail = win_end - win_start
+    if avail < min_s - 0.05:
+        return None
+    length = min(hi, avail)
+    if end_at is not None:
+        end = min(win_end, max(win_start + length, end_at))
+        return StorySegment(round(max(win_start, end - length), 3), round(end, 3), "payoff")
+    ws = [w for w in words if win_start <= w.start and w.end <= win_end]
+    best, best_key = None, None
+    t = win_start
+    while t + length <= win_end + 1e-6:
+        n = sum(1 for w in ws if t <= w.start and w.end <= t + length)
+        has_peak = peak is not None and t <= peak <= t + length
+        key = (n + (5 if has_peak else 0), -abs((peak or t) - (t + 0.6 * length)))
+        if best_key is None or key > best_key:
+            best, best_key = t, key
+        t += 1.0
+    start = best if best is not None else win_start
+    end = start + length
+    enders = [w.end for w in ws if w.text.rstrip().endswith((".", "!", "?")) and start + lo <= w.end <= end]
+    if enders:
+        end = max(enders) + SNAP_S
+    return StorySegment(round(start, 3), round(min(win_end, end), 3), "payoff")
 
 
 # ------------------------------------------------------------------------------ edge refinement

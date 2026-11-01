@@ -132,9 +132,13 @@ def cmd_rerender(args) -> int:
         print(f"{stats['eligible']} clip(s) would be rebuilt: {stats.get('clip_ids')}; "
               f"{stats['skipped_posted']} already posted (never touched)")
     else:
-        print(f"rebuilt {stats['rebuilt']} of {stats['eligible']} clip(s) via {stats['selector']}; "
-              f"{stats['kept_old']} left unchanged; {stats['skipped_posted']} already posted (never touched). "
-              "The worker re-gates and renders them.")
+        pq = stats["purged"]
+        print(f"ready queue: {pq['old_style']} old-layout clip(s) removed, {pq['to_approval']} sent for approval")
+        for clip_id, outcome, note in stats["clips"]:
+            print(f"  clip {clip_id}: {outcome}" + (f"  [{note}]" if note else ""))
+        print(f"rebuilt {stats['rebuilt']} of {stats['eligible']} clip(s) via {stats['selector']} "
+              f"({stats['fallback']} as fallback); {stats['kept_old']} left unchanged; "
+              f"{stats['skipped_posted']} already posted (never touched). The worker re-gates and renders them.")
     return 0
 
 
@@ -151,6 +155,33 @@ def cmd_addref(args) -> int:
     entry = add_draft(db, cfgm.get(), args.video, args.notes or "")
     print(yaml.safe_dump(entry, allow_unicode=True, sort_keys=False))
     print(f"draft {entry['id']} saved to data/refs/refs_local.yaml; Approve/Reject it in Telegram.")
+    return 0
+
+
+def cmd_reanalyze(args) -> int:
+    """Re-run detection + story selection on a campaign's sources with the current pipeline."""
+    from .reanalyze import reanalyze
+    from .worker import Worker
+
+    cfgm, db = _init("reanalyze", args.config)
+    worker = None if args.dry_run else Worker(cfgm, db, startup=False)
+    res = reanalyze(db, cfgm.get(), args.campaign, worker=worker, source_id=args.source, full=args.full,
+                    dry_run=args.dry_run)
+    pq = res["purged"]
+    if not args.dry_run:
+        print(f"ready queue: {pq['old_style']} old-layout clip(s) removed, {pq['to_approval']} sent for approval")
+    for s in res["sources"]:
+        print(f"source {s['source']} ({s['duration_min']:.0f} min, target {s['target']} candidates): "
+              f"keep {len(s['keep'])} posted/approved clip(s) {s['keep'] or ''}, "
+              f"{'would discard' if args.dry_run else 'discarded'} {len(s['discard'])} {s['discard'] or ''}"
+              + (f", {len(s['busy'])} rendering right now (left alone)" if s["busy"] else ""))
+        if not args.dry_run:
+            sel = s["selection"]
+            print(f"  detected {s['detected']} -> selected {sel['kept']} via {sel['selector']} "
+                  f"({sel['fallback']} single-segment/rule fallbacks, {sel['dropped']} dropped)")
+            print(f"  funnel {s['funnel']}")
+    if not args.dry_run:
+        print("The worker now gates and renders the new clips (about 2-3 min each) and sends them for approval.")
     return 0
 
 
@@ -172,6 +203,12 @@ def main(argv: list[str] | None = None) -> int:
     ar.add_argument("video")
     ar.add_argument("--notes", default="")
     ar.set_defaults(fn=cmd_addref)
+    ra = sub.add_parser("reanalyze", help="re-run detection + story selection on a campaign's sources")
+    ra.add_argument("--campaign", required=True)
+    ra.add_argument("--source", type=int, default=None, help="only this source id")
+    ra.add_argument("--full", action="store_true", help="also re-transcribe and re-detect scenes (slow)")
+    ra.add_argument("--dry-run", action="store_true")
+    ra.set_defaults(fn=cmd_reanalyze)
     rr = sub.add_parser("rerender", help="rebuild unposted clips in the headline/story style")
     rr.add_argument("--campaign", required=True)
     rr.add_argument("--all", action="store_true", help="also rebuild clips already in the headline style")

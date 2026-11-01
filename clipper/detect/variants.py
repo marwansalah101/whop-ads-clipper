@@ -162,26 +162,61 @@ def generate_variants(duration: float, rms: np.ndarray, hop: float, cuts: list[f
     return accepted
 
 
+def story_target(duration: float, max_variants: int, every_min: float) -> int:
+    """How many story moments a source should get: ~1 per ``every_min`` minutes, at least max_variants."""
+    return max(max_variants, int(math.ceil(duration / (every_min * 60.0))))
+
+
 def story_moments(duration: float, rms: np.ndarray, hop: float, cuts: list[float], segments: list[Segment],
                   max_moments: int, existing_peaks: Iterable[float] = (), min_gap_s: float = 60.0,
-                  window_s: float = 180.0) -> list[VariantSpec]:
-    """Story candidates: the strongest moments >= ``min_gap_s`` apart, each a window of up to
-    ``window_s`` (setup before the peak, payoff after) with a per-second intensity string."""
+                  window_s: float = 180.0, bucket_s: Optional[float] = None) -> list[VariantSpec]:
+    """Story candidates: strong moments >= ``min_gap_s`` apart, each a window of up to ``window_s``
+    (setup before the peak, payoff after) with a per-second intensity string.
+
+    With ``bucket_s`` the source is cut into stretches of that length and the best moment of each
+    stretch is taken first (so a 3 h VOD is covered end to end, not just its loudest half hour);
+    stretches with no speech and below-average signal are skipped.  Remaining slots go to the
+    strongest moments overall.
+    """
     from ..story import intensity_string, moment_window
 
     if max_moments <= 0 or duration <= 0:
         return []
     score = score_timeline(duration, hop, rms, cuts, segments)
     existing = list(existing_peaks)
+    peaks = find_peaks(score, hop, min_distance_s=min_gap_s,
+                       top_k=max(max_moments * 4, int(duration / min_gap_s) + 1) + len(existing))
+    word_times = sorted((w.start for s in segments for w in s.words)) or sorted(s.start for s in segments)
+
+    def speech_near(t: float, half: float = 45.0) -> int:
+        import bisect
+
+        return bisect.bisect_right(word_times, t + half) - bisect.bisect_left(word_times, t - half)
+
+    order: list[tuple[float, float]] = []
+    if bucket_s and duration > bucket_s * 1.5:
+        n_buckets = int(math.ceil(duration / bucket_s))
+        firsts = []
+        for b in range(n_buckets):
+            lo_t, hi_t = b * bucket_s, (b + 1) * bucket_s
+            inside = [(p, v) for p, v in peaks if lo_t <= p < hi_t]
+            if not inside:
+                continue
+            p, v = max(inside, key=lambda pv: pv[1])
+            if v < 0 and speech_near(p) == 0:
+                continue  # dead stretch (silence, no talking): don't force a candidate
+            firsts.append((p, v))
+        order = sorted(firsts, key=lambda pv: -pv[1])
+    order += [pv for pv in peaks if pv not in order]
     out: list[VariantSpec] = []
-    for peak, val in find_peaks(score, hop, min_distance_s=min_gap_s, top_k=max_moments * 3 + len(existing)):
+    lvl = np.maximum(to_db(rms), -60.0) if len(rms) else np.zeros(0)
+    per_s = int(round(1.0 / hop)) or 1
+    for peak, val in order:
         if len(out) >= max_moments:
             break
         if any(abs(peak - p) < min_gap_s for p in existing):
             continue
         w0, w1 = moment_window(peak, duration, window_s)
-        per_s = int(round(1.0 / hop)) or 1
-        lvl = np.maximum(to_db(rms), -60.0) if len(rms) else np.zeros(0)
         secs = []
         for t in range(int(w0), int(math.ceil(w1))):
             chunk = lvl[t * per_s:(t + 1) * per_s]

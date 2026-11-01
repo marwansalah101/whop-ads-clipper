@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import logging
 import time
+from pathlib import Path
 from typing import Optional
 
 from .config import AppConfig, Campaign
@@ -37,14 +38,78 @@ def approval_required(db: Database, camp: Campaign, campaign_id: int) -> bool:
     return approved_count(db, campaign_id) < APPROVALS_TO_GRADUATE
 
 
+POSTED = ("publishing", "pending_public", "published", "handoff_sent")
+
+
 def queue_posts(db: Database, cfg: AppConfig, clip_id: int, camp: Campaign) -> int:
+    """Put a clip in the ready queue for every enabled, allowed platform (reviving discarded rows)."""
     n = 0
+    now = time.time()
     for platform in camp.allowed_platforms:
         if cfg.platforms.enabled(platform):
-            db.execute("INSERT OR IGNORE INTO posts(clip_id, platform, status, created_at, updated_at) VALUES(?,?,?,?,?)",
-                       (clip_id, platform, "queued", time.time(), time.time()))
+            db.execute(
+                "INSERT INTO posts(clip_id, platform, status, created_at, updated_at) VALUES(?,?,?,?,?) "
+                "ON CONFLICT(clip_id, platform) DO UPDATE SET status = 'queued', attempts = 0, last_error = NULL, "
+                "next_attempt_at = NULL, updated_at = excluded.updated_at WHERE posts.status = 'discarded'",
+                (clip_id, platform, "queued", now, now))
             n += 1
     return n
+
+
+def discard_posts(db: Database, clip_id: int, reason: str) -> int:
+    """Take a clip out of the ready queue: unposted rows -> status discarded (rows are kept)."""
+    marks = ",".join("?" * len(POSTED))
+    cur = db.execute(f"UPDATE posts SET status = 'discarded', last_error = ?, updated_at = ? "
+                     f"WHERE clip_id = ? AND status NOT IN ({marks}) AND status != 'discarded'",
+                     (reason[:300], time.time(), clip_id, *POSTED))
+    return cur.rowcount if cur is not None and cur.rowcount is not None else 0
+
+
+def is_posted(db: Database, clip_id: int) -> bool:
+    marks = ",".join("?" * len(POSTED))
+    return bool(db.scalar(f"SELECT 1 FROM posts WHERE clip_id = ? AND status IN ({marks}) LIMIT 1", (clip_id, *POSTED)))
+
+
+def old_style(clip: dict, camp: Campaign) -> bool:
+    """Rendered with a layout other than the campaign's current one. Renders from before render_style
+    was recorded are all pre-headline, so they count as old only when the campaign now uses headline."""
+    current = camp.effective_layout()
+    style = clip.get("render_style")
+    if style is None:
+        return current == "headline"
+    return style != current
+
+
+def purge_queue(db: Database, cfg: AppConfig, camp: Campaign) -> dict:
+    """Clean the campaign's ready queue (rerender / reanalyze run this first).
+
+    * unposted clips rendered in an old layout leave the queue (posts -> discarded);
+    * unposted queued clips you never approved go through approval like new clips, when the campaign
+      requires approval (posts -> discarded; approving re-queues them).
+    Clips with any post already publishing/published/handed off are never touched.
+    """
+    cid = db.campaign_id(camp.name)
+    stats = {"old_style": 0, "to_approval": 0}
+    rows = db.all("SELECT DISTINCT c.* FROM clips c JOIN posts p ON p.clip_id = c.id "
+                  "WHERE c.campaign_id = ? AND p.status = 'queued' ORDER BY c.id", (cid,))
+    needs_ok = approval_required(db, camp, cid)
+    for r in rows:
+        clip = dict(r)
+        if is_posted(db, clip["id"]):
+            continue
+        if old_style(clip, camp):
+            discard_posts(db, clip["id"], f"old layout {clip.get('render_style') or 'pre-headline'}")
+            stats["old_style"] += 1
+            log.info("clip %d: %s layout, removed from the ready queue", clip["id"], clip.get("render_style") or "pre-headline")
+        elif needs_ok and clip.get("owner_state") != "approved":
+            discard_posts(db, clip["id"], "needs approval")
+            if clip.get("render_path") and Path(clip["render_path"]).is_file():
+                request_approval(db, clip, camp)
+            else:
+                db.update("clips", clip["id"], owner_state="pending", owner_at=time.time())
+            stats["to_approval"] += 1
+            log.info("clip %d was queued without approval: sent for approval", clip["id"])
+    return stats
 
 
 def describe_clip(clip: dict, camp: Campaign) -> str:

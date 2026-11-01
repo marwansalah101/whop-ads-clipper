@@ -11,8 +11,8 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from ..config import CaptionFormat
 from ..errors import SelectionError
-from ..headline import ALLOWED_EMOJI, headline_problems
-from ..story import ROLES, StorySegment, story_range, validate_segments
+from ..headline import ALLOWED_EMOJI, headline_problems, normalize_case
+from ..story import ROLES, StorySegment, repair_segments, story_range, validate_segments
 
 HOOK_MAX_WORDS = 8
 STORY_STYLE = "story"
@@ -77,6 +77,9 @@ class Decision(BaseModel):
     hashtags: list[str] = Field(default_factory=list)
     segments: list[SegmentOut] = Field(default_factory=list)
     ref_id: str = ""
+    # internal (never in the LLM schema): why this decision is a fallback / repaired, and quota deferral
+    note: str = ""
+    deferred: bool = False
 
     def story_segments(self) -> list[StorySegment]:
         return [StorySegment(round(x.start, 3), round(x.end, 3), x.role) for x in self.segments]
@@ -150,7 +153,8 @@ Rules (violations make the whole answer invalid):
   (except a disclosure tag when caption_rules ask for one). Follow the campaign's brief and caption_rules.
 - hashtags: 3-8 tags starting with '#', MUST include every campaign required_tags entry exactly.
 - Never use any campaign banned_words anywhere.
-- Keep at most remaining_today candidates per campaign; prefer the strongest, most self-contained moments.
+- Keep every candidate that makes a good, self-contained clip and drop the weak ones; daily volume is handled
+  for you (remaining_today is informational).
 - For dropped candidates set keep=false, start=null, end=null, hook="", caption="", hashtags=[].
 - edit_style is fixed per candidate; write the hook to fit it (wait_for_it: build anticipation; text_theory: a short theory/question shown on screen; punch_in/slowmo_detail: point at the detail).
 - For candidates whose edit_style is not "story": segments=[] and ref_id=""."""
@@ -165,6 +169,7 @@ STORY_INSTRUCTIONS = """STORY CANDIDATES (edit_style "story"): cut a short story
 - intensity: chat/audio intensity per second from window_start (0 calm .. 9 peak). Transcript lines start with [seconds].
 - hook is the on-screen HEADLINE shown for the whole clip (the 8-word hook limit does not apply):
   who + what + optional twist, 6-16 words, plain American English, must fit 3 short lines (~26 characters each).
+  Write it in sentence case (only the first word and real names capitalised), never Title Case.
   Real names ONLY from the campaign's people list or as spoken in the transcript; otherwise "this streamer", "he", "she".
   End with 1-2 emojis from: """ + " ".join(ALLOWED_EMOJI) + """ and no other emojis anywhere.
   At most one ALL-CAPS word. A quote of what was said is allowed: "short quote" + emoji.
@@ -292,6 +297,23 @@ def _plain(transcript: str) -> str:
     return " ".join(re.sub(r"\[\d+(?:\.\d+)?\]\s*", "", transcript).split())
 
 
+PROBLEM_KINDS = (
+    ("headline", ("headline",)),
+    ("caption", ("caption", "hashtag", "mention", "disclosure", "banned word", "required text")),
+    ("story", ("segment", "total", "window", "role", "overlap", "order", "start/end", "range", "length")),
+)
+
+
+def categorize(problems: list[str]) -> str:
+    """'story: total 31.2s outside 15-25s | headline: ...' (candidate prefixes removed)."""
+    groups: dict[str, list[str]] = {}
+    for prob in problems:
+        text = re.sub(r"^candidate \d+:\s*", "", prob)
+        kind = next((k for k, keys in PROBLEM_KINDS if any(key in text for key in keys)), "other")
+        groups.setdefault(kind, []).append(text)
+    return " | ".join(f"{k}: {'; '.join(v)}" for k, v in groups.items())
+
+
 def caption_problems(caption: str, hashtags: list[str], required_tags: list[str], f: CaptionFormat) -> list[str]:
     """campaign.caption_format rules: mentions, disclosure placement, hashtag budget."""
     probs: list[str] = []
@@ -324,9 +346,13 @@ def check_decision(d: Decision, c: CandidateInfo, b: CampaignBrief) -> tuple[Opt
     p = f"candidate {d.candidate_id}:"
     problems: list[str] = []
     segments: list[SegmentOut] = []
+    note = d.note
     if c.is_story:
-        segs = d.story_segments()
-        problems += [f"{p} {x}" for x in validate_segments(segs, c.win_start, c.win_end, b.min_s, b.max_s)]
+        segs, fixes = repair_segments(d.story_segments(), c.win_start, c.win_end, b.min_s, b.max_s)
+        if fixes:
+            note = "; ".join(x for x in (d.note, "repaired: " + ", ".join(dict.fromkeys(fixes))) if x)
+        problems += [f"{p} {x}" for x in validate_segments(segs, c.win_start, c.win_end, b.min_s, b.max_s,
+                                                           min_segments=1 if d.note.startswith("fallback") else 2)]
         if segs:
             d = d.model_copy(update={"start": segs[0].start, "end": segs[-1].end})
             segments = [SegmentOut(start=s.start, end=s.end, role=s.role) for s in segs]
@@ -339,6 +365,8 @@ def check_decision(d: Decision, c: CandidateInfo, b: CampaignBrief) -> tuple[Opt
         if dur < b.min_s - 0.05 or dur > b.max_s + 0.05:
             problems.append(f"{p} length {dur:.1f}s outside {b.min_s}-{b.max_s}s")
     hook = " ".join(d.hook.split())
+    if c.is_story and hook:  # LLMs like Title Case; lowercase the ordinary words so only real names stay capitalised
+        hook = normalize_case(hook, list(b.people) + ([c.streamer] if c.streamer else []), _plain(c.transcript))
     if not hook:
         problems.append(f"{p} empty {'headline' if c.is_story else 'hook'}")
     elif c.is_story:
@@ -369,7 +397,7 @@ def check_decision(d: Decision, c: CandidateInfo, b: CampaignBrief) -> tuple[Opt
     return Decision(candidate_id=d.candidate_id, keep=True,
                     start=round(max(d.start, c.win_start), 2), end=round(min(d.end, c.win_end), 2),
                     hook=hook, caption=caption, hashtags=tags, segments=segments,
-                    ref_id=(d.ref_id or "").strip()[:64]), problems
+                    ref_id=(d.ref_id or "").strip()[:64], note=note), problems
 
 
 def validate_partial(out: BatchOutput, cands: list[CandidateInfo], briefs: dict[str, CampaignBrief]
@@ -423,7 +451,8 @@ def enforce_quota(decisions: list[Decision], cands: list[CandidateInfo], briefs:
         if d.keep:
             camp = by_id[d.candidate_id].campaign
             if used.get(camp, 0) >= briefs[camp].remaining_today:
-                d = Decision(candidate_id=d.candidate_id, keep=False)
+                # over today's quota: not a quality verdict, the candidate waits for another day
+                d = Decision(candidate_id=d.candidate_id, keep=False, deferred=True)
             else:
                 used[camp] = used.get(camp, 0) + 1
         out.append(d)

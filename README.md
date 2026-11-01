@@ -159,6 +159,7 @@ Campaign fields:
 | `require_approval` | approve each rendered clip in Telegram before it's queued. Default: on until 10 clips of the campaign are approved, then off. `true`/`false` to force |
 | `max_clips_per_day` | clips produced per campaign per day (owner time zone) |
 | `max_variants` | file mode: total distinct variants per source (default 12) |
+| `candidate_every_min` | headline style: about one candidate moment per N minutes of source (default 8, so a 3 h VOD gets ~23); never fewer than `max_variants` |
 | `submit_window_sensitive` | post only while you are awake (Cairo 09:00–01:00), so you can submit quickly |
 | `edit_styles` | subset of `standard, punch_in, wait_for_it, text_theory, slowmo_detail` |
 
@@ -563,6 +564,11 @@ Some campaigns require you to submit a post on Whop **within 30 minutes of it go
 3. Peaks become windows snapped to sentence and scene boundaries.
 4. Variants differ by at least 5 s of start time **or** by edit style (punch-in, slow-mo detail, "wait for it", text-overlay theory).
 5. Generation stops at `max_variants`.
+6. Headline style: one candidate per moment instead, about one per `candidate_every_min` (8) minutes. The best moment
+   of each 8-minute stretch comes first, so a long VOD is covered end to end; dead stretches are skipped.
+7. Candidates over the daily clip quota wait for the next day (they are not dropped). Each stage is logged per source:
+   `funnel file:12: detected 23 (4 waiting) -> selected 17 (2 dropped by selector, 3 fallback) -> gated 15
+   (rejected: 1 max_reposts, 1 silence) -> rendered 15`.
 
 **Live mode**
 
@@ -583,7 +589,13 @@ Some campaigns require you to submit a post on Whop **within 30 minutes of it go
    * Segments must be in source order, not overlap, be at least 1.2 s each, and total 15–25 s (campaign min/max wins).
    * Headline: who + what + optional twist, 6–16 words, names only from `people`, 1–2 of 💀 😭 🙏 😂 🔥 😳 ❤️‍🩹 at
      the end, at most one CAPS word, quotes allowed, no vague hooks.
-   * A candidate that breaks a rule is regenerated once with its problems listed; if it still fails it is dropped.
+   * Before judging, small LLM slips are repaired: overlaps and order fixed, a total a few seconds off trimmed or
+     extended (never more than 2 s past the payoff), Title Case headlines lowercased except real names (`wamerican`
+     word list).
+   * A candidate that still breaks a rule is regenerated once with its problems listed. If it still fails: a valid
+     story with a bad headline/caption keeps its cuts with a rule-following headline/caption; otherwise it becomes a
+     single continuous 15–25 s clip in the same style (ending on the selector's payoff, silence trimmed). The rules it
+     broke are logged and stored on the clip (`story_note`).
    * Without an LLM, the heuristic keeps the speech around the peak (dead air cut) and uses a quote headline.
 3. Cuts are refined: silence at segment edges is trimmed (energy VAD) and cuts snap to word boundaries ±80 ms.
 4. `reaction` segments are zoomed 1.25–1.4× (centred on a face when the YuNet model finds one), a final `reveal` is
@@ -625,8 +637,29 @@ python -m clipper rerender --campaign <name>             # regenerate segments +
 ```
 
 Only clips that were never posted are rebuilt: a clip with any post publishing, published, pending public or handed
-off is never touched, so nothing is posted twice. Unposted queue entries are removed and re-created after the new
-render. `--all` also rebuilds clips that are already in the headline style.
+off is never touched, so nothing is posted twice. Unposted queue entries are marked `discarded` and come back after
+the new render is approved (or queued directly once approval isn't required). `--all` also rebuilds clips that are
+already in the headline style. When no valid story comes back, the clip is rebuilt as a single segment; each clip's
+outcome and the broken rules are printed.
+
+Both `rerender` and `reanalyze` first clean the campaign's ready queue:
+* unposted clips rendered in an old layout leave the queue (their posts become `discarded`);
+* unposted clips queued before approval existed go through approval like new clips (when the campaign requires it).
+
+### Re-analysing sources with the current pipeline
+
+```bash
+python -m clipper reanalyze --campaign <name> --dry-run           # what would be kept / discarded
+python -m clipper reanalyze --campaign <name> [--source <id>]     # re-detect + re-select now
+```
+
+* **Kept:** clips with any post publishing/published/pending public/handed off, and clips you approved in Telegram.
+  Their moments stay taken, so new clips respect `max_reposts`.
+* **Discarded:** every other clip from the source (its queued posts become `discarded`, its render file is deleted)
+  and the old candidates, so their moments can be proposed again.
+* Detection reuses the cached transcript and scene cuts; `--full` re-transcribes (about 1–2 h for 3 h of audio).
+* New candidates are selected immediately, outside the daily clip quota. The worker then gates and renders them
+  (about 2–3 min each) and sends them for approval. Clips rendering at that moment are left alone.
 
 ### Operations notes
 

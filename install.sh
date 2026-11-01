@@ -61,7 +61,7 @@ $SUDO DEBIAN_FRONTEND=noninteractive apt-get install -y ca-certificates curl git
   ffmpeg fonts-dejavu-core build-essential pkg-config sqlite3 \
   python3 python3-venv python3-dev \
   fonts-inter fonts-noto-color-emoji libraqm0 libfribidi0 libharfbuzz0b \
-  tesseract-ocr
+  tesseract-ocr wamerican
 python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 12) else 1)' \
   || { echo "need Python >= 3.12 (Ubuntu 24.04 ships 3.12); found $(python3 -V)" >&2; exit 1; }
 echo "python: $(python3 -V)   ffmpeg: $(ffmpeg -version | head -n1 | cut -d' ' -f3)"

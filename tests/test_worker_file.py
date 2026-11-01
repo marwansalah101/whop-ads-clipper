@@ -8,7 +8,7 @@ from .conftest import FakeTranscriber, file_campaign
 
 @pytest.mark.slow
 def test_file_mode_end_to_end(tmp_cfg, db, video60, tmp_path):
-    cfgm = tmp_cfg([file_campaign(video60, max_variants=3, max_clips_per_day=2, layout="split",
+    cfgm = tmp_cfg([file_campaign(video60, max_variants=3, max_clips_per_day=2, layout="split", require_approval=False,
                                   edit_styles=["standard", "punch_in"])])
     w = Worker(cfgm, db, transcriber=FakeTranscriber(), scene_fn=lambda p: [10.0, 20.0, 30.0])
     for _ in range(40):

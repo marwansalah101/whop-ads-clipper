@@ -144,7 +144,8 @@ class FakeHelix:
 def live_campaign():
     return {"name": "live", "campaign_url": "https://whop.com/live", "source_mode": "live_twitch",
             "source": {"streamers": ["abc"]}, "allowed_platforms": ["youtube"],
-            "rules": {"min_s": 15, "max_s": 60, "required_tags": ["#abc"]}, "facecam_crop": {"x": 0, "y": 0, "w": 0.3, "h": 0.3}}
+            "rules": {"min_s": 15, "max_s": 60, "required_tags": ["#abc"]}, "facecam_crop": {"x": 0, "y": 0, "w": 0.3, "h": 0.3},
+            "require_approval": False}
 
 
 @pytest.mark.slow
@@ -174,7 +175,7 @@ def test_capture_spike_to_candidate_to_render(tmp_cfg, db, ts_segments, tmp_path
     assert 700 <= peak_epoch - T0 <= 710
     assert cand["win_end"] - cand["win_start"] == pytest.approx(60, abs=1)
     assert Path(cand["media_path"]).is_file()
-    # worker transcribes, selects (heuristic), gates, renders the live window in split layout
+    # worker transcribes, selects a story (heuristic), gates, renders the live window in the headline style
     w = Worker(cfgm, db, transcriber=FakeTranscriber(words_per_s=3), scene_fn=lambda p: [])
     db.kv_set("select:last_batch_at", 0)
     for _ in range(10):

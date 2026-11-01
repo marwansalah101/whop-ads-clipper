@@ -138,6 +138,22 @@ def cmd_rerender(args) -> int:
     return 0
 
 
+def cmd_addref(args) -> int:
+    """Analyse a reference video and draft a style ref (status draft; approve it in Telegram)."""
+    import yaml
+
+    from .style_kb import add_draft
+
+    cfgm, db = _init("addref", args.config)
+    if not Path(args.video).is_file():
+        print(f"no such file: {args.video}", file=sys.stderr)
+        return 1
+    entry = add_draft(db, cfgm.get(), args.video, args.notes or "")
+    print(yaml.safe_dump(entry, allow_unicode=True, sort_keys=False))
+    print(f"draft {entry['id']} saved to data/refs/refs_local.yaml; Approve/Reject it in Telegram.")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="clipper")
     p.add_argument("-c", "--config", default=str(default_config_path()))
@@ -152,6 +168,10 @@ def main(argv: list[str] | None = None) -> int:
     tv.add_argument("channel")
     tv.add_argument("--limit", type=int, default=10)
     tv.set_defaults(fn=cmd_twitch_vods)
+    ar = sub.add_parser("addref", help="draft a style reference from a video (approve it in Telegram)")
+    ar.add_argument("video")
+    ar.add_argument("--notes", default="")
+    ar.set_defaults(fn=cmd_addref)
     rr = sub.add_parser("rerender", help="rebuild unposted clips in the headline/story style")
     rr.add_argument("--campaign", required=True)
     rr.add_argument("--all", action="store_true", help="also rebuild clips already in the headline style")

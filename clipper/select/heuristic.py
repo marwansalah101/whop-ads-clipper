@@ -58,7 +58,14 @@ def make_caption(c: CandidateInfo, b: CampaignBrief) -> str:
     if not first:
         first = "Wait until you see how this plays out." if c.edit_style == "wait_for_it" else "This one is worth the watch."
     parts = [first] + [rt for rt in b.required_text if rt.lower() not in first.lower()]
-    return " ".join(parts).strip()
+    text = " ".join(parts).strip()
+    f = b.caption_format
+    missing = [m for m in f.required_mentions if m.lower() not in text.lower()]
+    if missing:
+        text = f"{text} {' '.join(missing)}"
+    if f.disclosure_tag:
+        text = f"{text}\n{f.disclosure_tag}" if f.disclosure_own_line else f"{text} {f.disclosure_tag}"
+    return text
 
 
 def make_hashtags(b: CampaignBrief) -> list[str]:
@@ -67,6 +74,10 @@ def make_hashtags(b: CampaignBrief) -> list[str]:
         nt = norm_tag(t)
         if nt and nt.lower() not in {x.lower() for x in tags} and not contains_banned(nt, b.banned_words):
             tags.append(nt)
+    if b.caption_format.max_extra_hashtags is not None:
+        req = {t.lower() for t in b.required_tags}
+        extra = [t for t in tags if t.lower() not in req][: b.caption_format.max_extra_hashtags]
+        tags = [t for t in tags if t.lower() in req or t in extra]
     return tags[:8] if len(b.required_tags) <= 8 else tags
 
 

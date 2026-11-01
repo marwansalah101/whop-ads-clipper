@@ -164,6 +164,25 @@ def build_command(job: StoryRenderJob, cfg: RenderCfg, headline_png: str, headli
     return cmd, total
 
 
+# ------------------------------------------------------------------------------------- music guard
+MUSIC_MIN_UNDER_DB = 18.0
+
+
+def music_gain_db(voice_lufs: float, music_lufs: float, under_db: float = MUSIC_MIN_UNDER_DB) -> float:
+    """Gain for a music bed so it sits at least 18 dB under the original audio.
+
+    clipper adds no music today (style_defaults: original audio only); any future music bed must be
+    mixed through ``music_mix_filter`` so this floor can't be bypassed.
+    """
+    return (voice_lufs - max(under_db, MUSIC_MIN_UNDER_DB)) - music_lufs
+
+
+def music_mix_filter(voice: str, music: str, voice_lufs: float, music_lufs: float, out: str = "[amix]",
+                     under_db: float = MUSIC_MIN_UNDER_DB) -> str:
+    g = music_gain_db(voice_lufs, music_lufs, under_db)
+    return (f"{music}volume={g:.2f}dB[mbed];{voice}[mbed]amix=inputs=2:duration=first:normalize=0{out}")
+
+
 # ------------------------------------------------------------------------------------- captions
 def final_audio_wav(job: StoryRenderJob, cfg: RenderCfg, out_wav: str) -> str:
     """The clip's final audio track (same cuts + crossfades) as 16 kHz mono, for caption transcription."""

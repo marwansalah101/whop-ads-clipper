@@ -427,7 +427,15 @@ stage and warns above 1.4 GiB.
 * **Runtime refs:** the repo's `style_refs/style_refs.yaml` stays read-only on the server, so `git pull` never
   conflicts. Drafts, approved additions and auto-added own posts go to `data/refs/refs_local.yaml`, and the loader
   merges both files. The cap is 30 refs; only `source: own` refs are dropped to stay under it, never manual ones.
-* **Tesseract:** `tesseract-ocr` (apt) for OCR of the headline region.
+* **Tesseract:** `tesseract-ocr` (apt) for OCR of the headline region. Verified with tesseract 5.3.4 on a clipper
+  render: it reads the headline text (emoji come out as noise, which the LLM draft cleans up).
+* **`--image` placement:** clap's `--image <FILE>...` takes several values, so a following `-` (the stdin prompt)
+  could be read as an image. clipper passes `--image=<file>` right after `exec`; if an older CLI rejects the flag,
+  the call is repeated text-only.
+* **Approval** is stored on the clip (`owner_state`: pending/approved/rejected/regen); posts are only inserted when
+  you approve, so the poster needs no changes. "New headline" runs in the worker (the bot never calls the LLM).
+* **Music:** clipper adds no music (`style_defaults.music: none`). `story_render.music_mix_filter` is the only way a
+  future music bed could be mixed, and it always puts the bed at least 18 dB under the original audio.
 * **Interpretations** (call out if wrong):
   * `max_reposts` = how many clips may be made from the same source moment (overlapping range) per campaign.
     Default 1, so style variants of one moment no longer stack up.

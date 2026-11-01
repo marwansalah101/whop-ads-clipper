@@ -84,7 +84,8 @@ def transcript_for_window(transcript_json: Optional[str], start: float, end: flo
 def brief_for(camp: Campaign, remaining: int, cfg: Optional[AppConfig] = None) -> CampaignBrief:
     r = camp.rules
     b = CampaignBrief(camp.name, r.min_s, r.max_s, list(r.required_tags), list(r.required_text),
-                      list(r.banned_words), max(0, remaining), list(camp.extra_hashtags), people=list(camp.people))
+                      list(r.banned_words), max(0, remaining), list(camp.extra_hashtags), people=list(camp.people),
+                      brief=camp.brief, caption_format=camp.caption_format)
     if cfg is not None:
         b.headline_max_chars, b.headline_max_lines = cfg.render.headline_max_chars, cfg.render.headline_max_lines
     return b
@@ -177,6 +178,18 @@ def story_clip_fields(d: Decision, r, cfg: AppConfig, camp: Campaign, energy_fn:
     spoken = [w for s in segs for w in words_in_range(tsegs, s.start, s.end)]
     return {"start": segs[0].start, "end": segs[-1].end, "segments_json": segments_to_json(segs),
             "transcript_text": " ".join(w.text for w in spoken), "word_count": len(spoken)}
+
+
+def _ref_id(cfg: AppConfig, ref_id: str) -> Optional[str]:
+    """Keep the selector's ref_id only if it names a real, approved reference."""
+    if not ref_id:
+        return None
+    try:
+        from ..style_kb import clean_ref_id
+
+        return clean_ref_id(cfg, ref_id)
+    except Exception:
+        return None
 
 
 def candidate_info(r, camp: Campaign) -> CandidateInfo:
@@ -300,7 +313,7 @@ def run_selection(db: Database, cfg: AppConfig, provider_factory: ProviderFactor
                 "clips", campaign_id=r["campaign_id"], candidate_id=r["id"], source_key=r["source_key"],
                 media_path=r["media_path"], abs_start=r["media_offset"] + fields["start"],
                 abs_end=r["media_offset"] + fields["end"], edit_style=r["edit_style"], hook=d.hook, caption=d.caption,
-                hashtags_json=dumps(d.hashtags), selector=selector, ref_id=d.ref_id or None, **fields,
+                hashtags_json=dumps(d.hashtags), selector=selector, ref_id=_ref_id(cfg, d.ref_id), **fields,
             )
             db.update("candidates", r["id"], status="selected", batch_id=batch_id)
         stats["kept"] += 1

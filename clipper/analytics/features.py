@@ -1,6 +1,7 @@
 """Per-post features used for reporting and adaptation."""
 from __future__ import annotations
 
+import json
 import re
 from collections import Counter
 from typing import Any, Optional
@@ -19,6 +20,7 @@ really right well know think going come came one two lot way thing things""".spl
 FEATURE_SQL = (
     "SELECT p.id AS post_id, p.platform, p.url, p.external_id, p.status, p.published_at, p.live_at, p.removed_at, "
     "c.id AS clip_id, c.edit_style, c.hook, c.caption, c.start, c.end, c.transcript_text, c.selector, "
+    "c.ref_id, c.segments_json, "
     "k.name AS campaign, k.source_mode FROM posts p JOIN clips c ON c.id = p.clip_id "
     "JOIN campaigns k ON k.id = c.campaign_id"
 )
@@ -51,11 +53,16 @@ def features(row: Any) -> dict:
     ts = live_ts(row)
     et = to_local(ts, ET) if ts else None
     clip_len = float(row["end"] - row["start"])
+    keys = row.keys() if hasattr(row, "keys") else row
+    segs = json.loads(row["segments_json"]) if "segments_json" in keys and row["segments_json"] else []
+    if segs:  # story clips: the length actually shown, not first start..last end
+        clip_len = float(sum(s["end"] - s["start"] for s in segs))
     return {
         "platform": row["platform"],
         "campaign": row["campaign"],
         "source_mode": row["source_mode"],
         "edit_style": row["edit_style"],
+        "ref_id": (row["ref_id"] if "ref_id" in keys else None) or None,
         "hook": row["hook"],
         "caption_len": len(row["caption"] or ""),
         "clip_len": round(clip_len, 1),

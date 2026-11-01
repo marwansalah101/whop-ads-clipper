@@ -9,6 +9,7 @@ from typing import Optional
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
+from ..config import CaptionFormat
 from ..errors import SelectionError
 from ..headline import ALLOWED_EMOJI, headline_problems
 from ..story import ROLES, StorySegment, story_range, validate_segments
@@ -50,6 +51,8 @@ class CampaignBrief:
     extra_hashtags: list[str] = field(default_factory=list)
     preferred_len: Optional[float] = None  # learned target length (already clamped to min_s..max_s)
     people: list[str] = field(default_factory=list)  # real names allowed in headlines
+    brief: str = ""
+    caption_format: CaptionFormat = field(default_factory=CaptionFormat)
     headline_max_chars: int = 26
     headline_max_lines: int = 3
 
@@ -143,7 +146,8 @@ Rules (violations make the whole answer invalid):
 - start/end are seconds on the candidate's media timeline and must lie inside its [window_start, window_end].
 - end - start must be within the campaign's [min_s, max_s] (story candidates: the segment total instead). Start on a clean sentence/beat; end right after the payoff.
 - hook: American English, punchy, at most 8 words, no hashtags, no emojis, no ALL-CAPS sentences, no false claims.
-- caption: 1-2 short sentences in American English. Include every campaign required_text string verbatim. No hashtags in the caption.
+- caption: 1-2 short sentences in American English. Include every campaign required_text string verbatim. No hashtags in the caption
+  (except a disclosure tag when caption_rules ask for one). Follow the campaign's brief and caption_rules.
 - hashtags: 3-8 tags starting with '#', MUST include every campaign required_tags entry exactly.
 - Never use any campaign banned_words anywhere.
 - Keep at most remaining_today candidates per campaign; prefer the strongest, most self-contained moments.
@@ -169,8 +173,30 @@ STORY_INSTRUCTIONS = """STORY CANDIDATES (edit_style "story"): cut a short story
 - ref_id: id of the style reference you followed, or "" if none was given."""
 
 
+def caption_rules_text(f: CaptionFormat) -> list[str]:
+    out = []
+    if f.required_mentions:
+        out.append(f"caption must mention {', '.join(f.required_mentions)}")
+    if f.disclosure_tag:
+        out.append(f"the caption's LAST line must be exactly {f.disclosure_tag!r} (on its own line, right after the "
+                   f"caption text)" if f.disclosure_own_line else
+                   f"the caption must end with {f.disclosure_tag!r} right after the caption text")
+    if f.max_extra_hashtags is not None:
+        out.append(f"at most {f.max_extra_hashtags} hashtag(s) besides required_tags")
+    return out
+
+
 def _fmt_rules(b: CampaignBrief) -> dict:
-    extra = {"people": b.people} if b.people else {}
+    extra: dict = {"people": b.people} if b.people else {}
+    if b.brief:
+        extra["brief"] = b.brief[:1500]
+    f = b.caption_format
+    if caption_rules_text(f):
+        extra["caption_rules"] = caption_rules_text(f)
+    if f.caption_examples:
+        extra["caption_examples (style only, never copy)"] = f.caption_examples[:5]
+    if f.hook_examples:
+        extra["headline_examples (style only, never copy)"] = f.hook_examples[:5]
     return {**extra,
         "campaign": b.name,
         "min_s": b.min_s,
@@ -266,6 +292,33 @@ def _plain(transcript: str) -> str:
     return " ".join(re.sub(r"\[\d+(?:\.\d+)?\]\s*", "", transcript).split())
 
 
+def caption_problems(caption: str, hashtags: list[str], required_tags: list[str], f: CaptionFormat) -> list[str]:
+    """campaign.caption_format rules: mentions, disclosure placement, hashtag budget."""
+    probs: list[str] = []
+    low = caption.lower()
+    for m in f.required_mentions:
+        if m.lower() not in low:
+            probs.append(f"caption missing required mention {m!r}")
+    tag = (f.disclosure_tag or "").strip()
+    if tag:
+        lines = [ln.strip() for ln in caption.strip().splitlines() if ln.strip()]
+        if f.disclosure_own_line:
+            if len(lines) < 2 or lines[-1].lower() != tag.lower():
+                probs.append(f"disclosure {tag!r} must be on its own line right after the caption text")
+            elif any(tag.lower() in ln.lower() for ln in lines[:-1]):
+                probs.append(f"disclosure {tag!r} must appear once, on the last line")
+        else:
+            body = caption.rstrip()
+            if not body.lower().endswith(tag.lower()) or not body[: -len(tag)].strip():
+                probs.append(f"disclosure {tag!r} must come right after the caption text")
+    if f.max_extra_hashtags is not None:
+        req = {t.lower() for t in required_tags}
+        extra = [t for t in hashtags if t.lower() not in req]
+        if len(extra) > f.max_extra_hashtags:
+            probs.append(f"{len(extra)} extra hashtags (max {f.max_extra_hashtags} besides the required ones)")
+    return probs
+
+
 def check_decision(d: Decision, c: CandidateInfo, b: CampaignBrief) -> tuple[Optional[Decision], list[str]]:
     """Validate one kept decision. Returns (normalised decision, problems)."""
     p = f"candidate {d.candidate_id}:"
@@ -309,6 +362,7 @@ def check_decision(d: Decision, c: CandidateInfo, b: CampaignBrief) -> tuple[Opt
     for rt in b.required_tags:
         if rt.lower() not in lower_tags:
             problems.append(f"{p} hashtags missing required tag {rt}")
+    problems += [f"{p} {x}" for x in caption_problems(caption, tags, b.required_tags, b.caption_format)]
     bad = contains_banned(" ".join([hook, caption, " ".join(tags)]), b.banned_words)
     if bad:
         problems.append(f"{p} uses banned word {bad!r}")

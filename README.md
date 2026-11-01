@@ -153,6 +153,10 @@ Campaign fields:
 | `layout` | `auto` (= `headline`, the story style) / `split` / `center_crop` / `blur_fit` |
 | `captions` | `off` (default) or `words`: 2–4 word cards in the lower third, transcribed from the finished clip |
 | `people` | real names headlines may use (e.g. `["Marlon", "Lacy"]`). Names are never invented |
+| `brief` | the campaign brief from the Whop page; it goes into the selector prompt |
+| `caption_format` | `disclosure_tag` (e.g. `#ad`), `disclosure_own_line` (default true: the tag is its own line right after the caption text), `max_extra_hashtags` (beyond `required_tags`), `required_mentions` (e.g. `["@brand"]`), `caption_examples`, `hook_examples` (style examples, never copied). Captions are validated; a failing one is regenerated once, else the clip is dropped |
+| `max_reposts` | how many clips may come from the same source moment (overlapping range); default 1 |
+| `require_approval` | approve each rendered clip in Telegram before it's queued. Default: on until 10 clips of the campaign are approved, then off. `true`/`false` to force |
 | `max_clips_per_day` | clips produced per campaign per day (owner time zone) |
 | `max_variants` | file mode: total distinct variants per source (default 12) |
 | `submit_window_sensitive` | post only while you are awake (Cairo 09:00–01:00), so you can submit quickly |
@@ -495,6 +499,14 @@ Some campaigns require you to submit a post on Whop **within 30 minutes of it go
 
   It's followed by the **daily summary**: per campaign, clips made, posted, submitted, missed deadlines, views and
   estimated earnings, plus the weekly audience country split.
+* **Approving clips** (`require_approval`): each rendered clip arrives as the video plus its headline, segment list
+  and caption, with **✅ Approve**, **❌ Reject** and **🔁 New headline**. Only approved clips enter the ready queue.
+  New headline writes a different one (same rules), re-renders and asks again. `/approvals` lists what's waiting.
+* **Style references:** send or forward a video with the caption `/addref <notes>` (or reply `/addref` to a video,
+  or send `/addref` and then the video). The worker measures it (duration, scene cuts, a 4-frame keyframe strip,
+  OCR of the headline), the LLM drafts an entry, and you get it with **Approve/Reject**. Telegram bots can only
+  download 20 MB; for bigger files run `python -m clipper addref <file> --notes "..."` on the server. Every week your
+  top-scoring headline-style posts are added as refs too (`source: own`, max 30 refs; manual refs are never dropped).
 * **Commands:**
   * `/available` and `/stop`
   * `/status`: availability, queues, paused platforms, service heartbeats
@@ -502,6 +514,7 @@ Some campaigns require you to submit a post on Whop **within 30 minutes of it go
   * `/stats`: the performance report on demand
   * `/summary`
   * `/pause <platform>` and `/resume <platform>`
+  * `/approvals`, `/addref [notes]`
 * **Alerts:**
   * token or refresh failures (the platform is paused; clips are kept)
   * capture down for more than 10 min while a streamer is live
@@ -595,6 +608,14 @@ Some campaigns require you to submit a post on Whop **within 30 minutes of it go
 * Dedupe against all your own clips:
   * transcript similarity > 0.8, or
   * an overlapping source range with the same edit style. That means a start less than 5 s apart, or more than 75 % overlap.
+
+### Style knowledge base
+
+`style_refs/style_refs.yaml` (in the repo) holds the house style (`style_defaults`), the `headline_rules` and the
+manual reference posts, with their keyframe strips next to it. Runtime additions (`/addref` drafts, approved refs,
+weekly own posts) go to `data/refs/refs_local.yaml`; raw reference videos stay in `data/refs/videos` (not in git).
+For story candidates the selector prompt gets the style defaults, the headline rules and the 3 refs most similar to
+the batch; the `ref_id` it followed is stored on the clip, and the weekly report scores each ref.
 
 ### Rebuilding clips in the new style
 

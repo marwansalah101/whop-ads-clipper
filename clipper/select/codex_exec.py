@@ -20,6 +20,7 @@ log = logging.getLogger(__name__)
 
 _AUTH_HINT = re.compile(r"(log ?in|unauthori[sz]ed|401|auth\.json|refresh token|expired)", re.I)
 _LIMIT_HINT = re.compile(r"(usage limit|rate limit|429|quota)", re.I)
+_FLAG_HINT = re.compile(r"(unexpected argument|unrecognized|unknown (option|argument)|found argument)", re.I)
 
 # Stripped from codex's environment so `codex exec` always authenticates with the
 # ChatGPT login cached in $CODEX_HOME/auth.json, never with an API key.
@@ -45,9 +46,11 @@ class CodexExecProvider(LLMProvider):
         self.cfg = cfg
         self.runner = runner
 
-    def build_cmd(self, schema_path: Path, out_path: Path) -> list[str]:
+    def build_cmd(self, schema_path: Path, out_path: Path, images: tuple = ()) -> list[str]:
         binary = shutil.which(self.cfg.binary) or self.cfg.binary
-        cmd = [binary, "exec", "--skip-git-repo-check", "--sandbox", "read-only", "--color", "never",
+        # --image=<file> (one value per flag) right after `exec`, so it can never swallow the "-" prompt argument
+        cmd = [binary, "exec", *[f"--image={p}" for p in images], "--skip-git-repo-check", "--sandbox", "read-only",
+               "--color", "never",
                "--output-last-message", str(out_path)]
         if self.cfg.use_output_schema:
             cmd += ["--output-schema", str(schema_path)]
@@ -57,13 +60,25 @@ class CodexExecProvider(LLMProvider):
         cmd.append("-")  # read the prompt from stdin
         return cmd
 
-    def complete(self, prompt: str, schema: dict) -> str:
+    def complete(self, prompt: str, schema: dict, images: tuple = ()) -> str:
+        """``images`` are attached with ``--image`` (codex CLI); if the installed CLI rejects the flag the
+        call is repeated text-only."""
+        if images:
+            try:
+                return self._complete(prompt, schema, tuple(str(i) for i in images))
+            except SelectionError as e:
+                if not _FLAG_HINT.search(str(e)):
+                    raise
+                log.warning("codex rejected --image; retrying text-only: %s", e)
+        return self._complete(prompt, schema, ())
+
+    def _complete(self, prompt: str, schema: dict, images: tuple) -> str:
         with tempfile.TemporaryDirectory(prefix="clipper-codex-") as td:
             tdp = Path(td)
             schema_path = tdp / "schema.json"
             out_path = tdp / "last_message.json"
             schema_path.write_text(json.dumps(schema))
-            cmd = self.build_cmd(schema_path, out_path)
+            cmd = self.build_cmd(schema_path, out_path, images)
             try:
                 res = self.runner(cmd, input=prompt.encode("utf-8"), capture_output=True, timeout=self.cfg.timeout_s, cwd=td,
                                   env=codex_env())

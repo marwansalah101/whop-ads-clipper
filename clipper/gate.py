@@ -11,7 +11,7 @@ from . import media
 from .config import AppConfig, Campaign
 from .db import Database, loads
 from .ranges import range_duplicate
-from .select.base import contains_banned
+from .select.base import caption_problems, contains_banned
 from .story import segments_from_json
 
 log = logging.getLogger(__name__)
@@ -62,6 +62,19 @@ def find_duplicate(db: Database, cfg: AppConfig, clip: dict) -> Optional[str]:
     return None
 
 
+def repost_count(db: Database, clip: dict, min_overlap_s: float = 1.0) -> int:
+    """Other live clips of the same campaign cut from the same source moment (ranges overlap >= 1 s)."""
+    n = 0
+    for r in db.all(
+        "SELECT abs_start, abs_end FROM clips WHERE id != ? AND campaign_id = ? AND source_key = ? "
+        "AND status NOT IN ('rejected', 'selected', 'failed')",
+        (clip["id"], clip["campaign_id"], clip["source_key"]),
+    ):
+        if min(r["abs_end"], clip["abs_end"]) - max(r["abs_start"], clip["abs_start"]) >= min_overlap_s:
+            n += 1
+    return n
+
+
 def gate_clip(db: Database, cfg: AppConfig, clip: dict, camp: Campaign,
               silence_fn: Callable[..., float] = media.silence_ratio) -> GateResult:
     r = camp.rules
@@ -83,6 +96,9 @@ def gate_clip(db: Database, cfg: AppConfig, clip: dict, camp: Campaign,
     missing_text = [t for t in r.required_text if t.lower() not in clip["caption"].lower()]
     if missing_text:
         return GateResult(False, f"caption missing required text {missing_text}")
+    cap = caption_problems(clip["caption"], hashtags, r.required_tags, camp.caption_format)
+    if cap:
+        return GateResult(False, "; ".join(cap))
     if camp.source_mode == "live_twitch" and clip["word_count"] < cfg.gate.min_words_live:
         return GateResult(False, f"only {clip['word_count']} words (< {cfg.gate.min_words_live})")
     try:
@@ -95,4 +111,7 @@ def gate_clip(db: Database, cfg: AppConfig, clip: dict, camp: Campaign,
     dup = find_duplicate(db, cfg, clip)
     if dup:
         return GateResult(False, dup)
+    n = repost_count(db, clip)
+    if n >= camp.max_reposts:
+        return GateResult(False, f"moment already clipped {n} time(s) (max_reposts {camp.max_reposts})")
     return GateResult(True)

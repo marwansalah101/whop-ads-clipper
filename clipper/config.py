@@ -106,6 +106,16 @@ class TwitchSource(_Base):
         return [s.strip().lower().lstrip("#") for s in v]
 
 
+class CaptionFormat(_Base):
+    """How post captions must look (validated; a failing caption is regenerated once, else the clip is dropped)."""
+    disclosure_tag: Optional[str] = None      # e.g. "#ad" or "Sponsored by @brand"
+    disclosure_own_line: bool = True          # the tag sits on its own line right after the caption text
+    max_extra_hashtags: Optional[int] = Field(default=None, ge=0)  # hashtags beyond rules.required_tags
+    required_mentions: list[str] = Field(default_factory=list)     # e.g. ["@brand"], must appear in the caption
+    caption_examples: list[str] = Field(default_factory=list)      # good captions (few-shot, never copied)
+    hook_examples: list[str] = Field(default_factory=list)         # good headlines/hooks (few-shot)
+
+
 class Campaign(_Base):
     name: str = Field(min_length=1)
     campaign_url: str
@@ -122,6 +132,11 @@ class Campaign(_Base):
     layout: Literal["auto", "headline", "split", "center_crop", "blur_fit"] = "auto"  # auto = headline
     captions: Literal["off", "words"] = "off"   # words: re-transcribe the final clip, 2-4 word cards, lower third
     people: list[str] = Field(default_factory=list)  # real names allowed in headlines (never invented)
+    brief: str = ""                                    # campaign brief from the Whop page (goes into the prompt)
+    caption_format: CaptionFormat = Field(default_factory=CaptionFormat)
+    max_reposts: int = Field(default=1, ge=1)          # clips per source moment (overlapping range)
+    # owner approves each rendered clip in Telegram before it is queued; None = on until 10 clips are approved
+    require_approval: Optional[bool] = None
     max_clips_per_day: int = Field(default=6, ge=0)
     max_variants: int = Field(default=12, ge=1)
     submit_window_sensitive: bool = False

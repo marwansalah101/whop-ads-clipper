@@ -20,6 +20,7 @@ from . import proc
 from .capture.file_source import (Downloader, clean_partials, config_uris, default_downloader, discover_sources,
                                   fetch_source, remove_stale_sources, slug)
 from .progress import Progress
+from . import approval
 from .config import AppConfig, Campaign, ConfigManager
 from .db import Database, dumps, loads
 from .detect.scenes import detect_cuts
@@ -108,7 +109,8 @@ class Worker:
                 log.info("selection: %s", stats)
             did = did or bool(stats["candidates"])
         try:
-            for step in (self.step_gate, self.step_render, self.step_transcribe_live, self.step_download, self.step_analyze):
+            for step in (self.step_gate, self.step_regen_headline, self.step_render, self.step_addref,
+                         self.step_transcribe_live, self.step_download, self.step_analyze):
                 if step(now):
                     return True
             return did
@@ -208,16 +210,60 @@ class Worker:
                 alert(self.db, f"render_failed:{clip['id']}", f"Render failed 3x for clip {clip['id']} ({camp.name}): {str(e)[:300]}",
                       self.cfg.ops.alert_cooldown_h)
             return True
+        needs_ok = clip.get("owner_state") == "rerender" or approval.approval_required(self.db, camp, clip["campaign_id"])
         with self.db.tx():
             self.db.update("clips", clip["id"], status="rendered", render_path=str(out), rendered_at=time.time(),
                            render_style=layout)
-            for platform in camp.allowed_platforms:
-                if self.cfg.platforms.enabled(platform):
-                    self.db.execute(
-                        "INSERT OR IGNORE INTO posts(clip_id, platform, status, created_at, updated_at) VALUES(?,?,?,?,?)",
-                        (clip["id"], platform, "queued", time.time(), time.time()),
-                    )
-        log.info("clip %d rendered -> %s", clip["id"], out)
+            if not needs_ok:
+                approval.queue_posts(self.db, self.cfg, clip["id"], camp)
+        if needs_ok:
+            approval.request_approval(self.db, dict(self.db.one("SELECT * FROM clips WHERE id = ?", (clip["id"],))), camp)
+            log.info("clip %d rendered -> %s (waiting for owner approval)", clip["id"], out)
+        else:
+            log.info("clip %d rendered -> %s", clip["id"], out)
+        return True
+
+    def step_regen_headline(self, now: float) -> bool:
+        """Owner tapped "New headline": write a different one, re-render, ask again."""
+        row = self.db.one("SELECT * FROM clips WHERE owner_state = 'regen' AND status = 'rendered' ORDER BY id LIMIT 1")
+        if not row:
+            return False
+        clip = dict(row)
+        camp = self.campaign_for(clip["campaign_id"])
+        if camp is None:
+            self.db.update("clips", clip["id"], status="rejected", reject_reason="campaign inactive", owner_state=None)
+            return True
+        cand = self.db.one("SELECT streamer FROM candidates WHERE id = ?", (clip["candidate_id"],))
+        self.progress.set("headline", None, f"clip {clip['id']}")
+        try:
+            providers = list(self.provider_factory(self.cfg) or [])
+        except Exception as e:
+            log.warning("no LLM providers for the new headline: %s", e)
+            providers = []
+        if not isinstance(providers, list):
+            providers = [providers]
+        hook, source = approval.new_headline(clip, camp, self.cfg, providers, cand["streamer"] if cand else None)
+        self.db.update("clips", clip["id"], hook=hook, status="approved", owner_state="rerender", render_attempts=0,
+                       selector=f"{clip['selector']}+headline/{source}")
+        log.info("clip %d: new headline via %s: %r", clip["id"], source, hook)
+        return True
+
+    def step_addref(self, now: float) -> bool:
+        """Videos sent to the bot with /addref wait in data/refs/inbox; draft a style ref for each."""
+        from . import style_kb
+
+        job = style_kb.next_inbox_job(self.cfg)
+        if job is None:
+            return False
+        self.progress.set("addref", None, job.name)
+        try:
+            style_kb.process_inbox_job(self.db, self.cfg, job)
+        except proc.Interrupted:
+            raise
+        except Exception as e:
+            log.exception("addref job %s failed", job.name)
+            self.db.notify("info", f"⚠️ /addref failed for {job.name}: {str(e)[:300]}")
+            style_kb.finish_inbox_job(job, ok=False)
         return True
 
     def story_segments(self, clip: dict) -> list[StorySegment]:

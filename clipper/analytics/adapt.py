@@ -132,6 +132,7 @@ class Adapter:
         ranked = sorted(self.pool, key=lambda p: -p.score)
         def ex(p: ScoredPost) -> dict:
             return {"platform": p.platform, "score": p.score, "edit_style": p.features["edit_style"],
+                    **({"ref_id": p.features["ref_id"]} if p.features.get("ref_id") else {}),
                     "hook": p.features["hook"], "length_s": p.features["clip_len"],
                     "caption": (self.db.scalar("SELECT caption FROM clips c JOIN posts p ON p.clip_id = c.id WHERE p.id = ?",
                                                (p.post_id,)) or "")[:160]}

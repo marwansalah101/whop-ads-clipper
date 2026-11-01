@@ -168,6 +168,16 @@ campaigns:
     layout: auto                 # auto = headline (story edit + headline box) | blur_fit | center_crop | split
     captions: off                # off | words (2-4 word cards, lower third, from the final clip's audio)
     people: []                   # real names the headline may use, e.g. ["Marlon", "Lacy"]; never invented
+    brief: ""                    # campaign brief from the Whop page (goes into the selector prompt)
+    caption_format:
+      disclosure_tag: null       # e.g. "#ad"; must be on its own line right after the caption text
+      disclosure_own_line: true
+      max_extra_hashtags: null   # hashtags allowed besides rules.required_tags
+      required_mentions: []      # e.g. ["@brand"]
+      caption_examples: []
+      hook_examples: []
+    max_reposts: 1               # clips per source moment
+    require_approval: null       # null = approve in Telegram until 10 clips are approved; true/false to force
     max_clips_per_day: 4
     max_variants: 12
     submit_window_sensitive: false

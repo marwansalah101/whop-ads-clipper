@@ -21,7 +21,7 @@ from . import media
 from .config import AppConfig
 from .db import Database, dumps, loads
 from .select.base import CandidateInfo
-from .select.runner import ProviderFactory, brief_for, choose, make_providers, story_clip_fields
+from .select.runner import ProviderFactory, _ref_id, brief_for, choose, make_providers, story_clip_fields
 from .story import intensity_string, moment_window
 from .transcribe import segments_from_json, segments_to_json, slice_segments
 
@@ -132,9 +132,9 @@ def rerender_campaign(db: Database, cfg: AppConfig, campaign: str, provider_fact
                 db.execute(f"DELETE FROM posts WHERE clip_id = ? AND status NOT IN ({','.join('?' * len(POSTED))})",
                            (clip["id"], *POSTED))
                 db.update("clips", clip["id"], status="selected", edit_style="story", hook=d.hook, caption=d.caption,
-                          hashtags_json=dumps(d.hashtags), ref_id=d.ref_id or None, selector=f"rerender/{selector}",
+                          hashtags_json=dumps(d.hashtags), ref_id=_ref_id(cfg, d.ref_id), selector=f"rerender/{selector}",
                           abs_start=r["media_offset"] + fields["start"], abs_end=r["media_offset"] + fields["end"],
-                          render_attempts=0, reject_reason=None, **fields)
+                          render_attempts=0, reject_reason=None, owner_state=None, **fields)
             stats["rebuilt"] += 1
             log.info("clip %d rebuilt as a %d-segment story: %r", clip["id"], len(loads(fields["segments_json"], [])), d.hook)
     return stats

@@ -241,7 +241,7 @@ def test_story_selection_creates_clip_with_segments(db):
 # ------------------------------------------------------------------------------ worker + rerender
 @pytest.mark.slow
 def test_worker_story_end_to_end(tmp_cfg, db, video60):
-    cfgm = tmp_cfg([file_campaign(video60, max_variants=2, max_clips_per_day=2)])  # layout auto = headline
+    cfgm = tmp_cfg([file_campaign(video60, max_variants=2, max_clips_per_day=2, require_approval=False)])  # auto = headline
     w = Worker(cfgm, db, transcriber=FakeTranscriber(), scene_fn=lambda p: [10.0, 20.0, 30.0])
     for _ in range(40):
         if not w.tick():
